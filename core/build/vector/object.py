@@ -3,39 +3,101 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # begin: 2014-01-11
 
+import os
+
+from qgis.PyQt.QtGui import QImageReader
+
+from ..datamanager.material import MaterialManager, MaterialType
 from ...const import LayerType, PropertyID as PID
+from ...geometry import PolygonGeometry, TINGeometry
 from ....gui.propwidget import PropertyWidget, WVT
+from ....utils.logging import logger
 
 
 class ObjectTypeBase:
+    """Base class for all 3D object types.
+
+    This is the abstract base class for various types of 3D objects.
+    Subclasses are expected to implement methods that provide material and geometry data for each feature.
+    """
 
     experimental = False
 
     def __init__(self, settings, mtlManager=None):
+        """
+        Args:
+            settings: ExportSettings object
+            mtlManager: MaterialManager object (optional)
+                Note: mtlManager needs to be set before calling .material()
+        """
         self.settings = settings
-        self.mtlManager = mtlManager        # material manager needs to be set before calling .material()
+        self.mtlManager: MaterialManager = mtlManager
 
     def setupWidgets(self, ppage):
+        """Setup UI widgets for object type properties.
+
+        This method is called to configure the property widgets displayed in the UI
+        for this object type. Subclasses should override this to define custom properties.
+
+        Args:
+            ppage: VectorPropertyPage widget to setup
+        """
         pass
 
     def material(self, feat):
+        """Get material properties for a feature.
+
+        This method should return a dictionary containing material information for the given feature.
+        The material manager is used to avoid generating duplicate materials.
+
+        Args:
+            feat: Feature object
+
+        Returns:
+            A dictionary with material properties (e.g., {"idx": material_index}), where idx is
+            the unique material index obtained from MaterialManager
+        """
         pass
 
     def geometry(self, feat, geom):
+        """Get 3D geometry data for a feature.
+
+        This method should return a dictionary containing geometry data for the given feature.
+
+        Args:
+            feat: Feature object
+            geom: VectorGeometry subclass object
+
+        Returns:
+            A dictionary with geometry data (e.g., {"pts": [[0, 0, 0], [10, 10, 10]], "r": 5})
+        """
         pass
 
     def defaultValue(self):
+        """Get default size value.
+
+        Calculates a reasonable default value for geometry properties like radius or width.
+
+        Returns:
+            Float value as default size
+        """
         return float("{0:.3g}".format(self.settings.baseExtent().width() * 0.01))
 
     def defaultValueZ(self):
+        """Get default height value
+
+        Calculates a reasonable default value for height properties, taking into account
+        the z-scale factor and map extent.
+
+        Returns:
+            Float value as default height
+        """
         return float("{0:.3g}".format(self.settings.baseExtent().width() * self.settings.mapTo3d().zScale * 0.01))
 
     @classmethod
     def displayName(cls):
+        """Get the display name of the object type."""
         return tr(cls.name)
-
-    # def layerProperties(self, layer):
-    #     return {}
 
 
 class PointTypeBase(ObjectTypeBase):
@@ -57,7 +119,9 @@ class PolygonTypeBase(ObjectTypeBase):
 class PointBasicTypeBase(PointTypeBase):
 
     def material(self, feat):
-        return {"idx": self.mtlManager.getMeshMaterialIndex(feat.prop(PID.C), feat.prop(PID.OP))}
+        return {
+            "idx": self.mtlManager.getMeshIndex(color=feat.prop(PID.C), opacity=feat.prop(PID.OP))
+        }
 
 
 class PointType(PointTypeBase):
@@ -66,10 +130,16 @@ class PointType(PointTypeBase):
     pids = [PID.C, PID.OP, PID.M0]
 
     def setupWidgets(self, ppage):
-        ppage.setupWidgets(mtlItems=[{"name": "Size", "defVal": 1}])
+        ppage.setupWidgets(
+            mtlItems=[
+                {"name": "Size", "defVal": 1}
+            ]
+        )
 
     def material(self, feat):
-        return {"idx": self.mtlManager.getPointMaterialIndex(feat.prop(PID.C), feat.prop(PID.OP), feat.prop(PID.M0))}
+        return {
+            "idx": self.mtlManager.getMeshIndex(MaterialType.POINT, feat.prop(PID.C), feat.prop(PID.OP), options=(feat.prop(PID.M0),))
+        }
 
     def geometry(self, feat, geom):
         v = []
@@ -81,30 +151,57 @@ class PointType(PointTypeBase):
 class SphereType(PointBasicTypeBase):
 
     name = "Sphere"
-    pids = [PID.C, PID.OP, PID.G0]
+    pids = [PID.C, PID.OP, PID.G0, PID.M0]
 
     def setupWidgets(self, ppage):
-        ppage.setupWidgets(geomItems=[{"name": "Radius", "defVal": self.defaultValue()}])
+        ppage.setupWidgets(
+            geomItems=[
+                {"name": "Radius", "defVal": self.defaultValue()}
+            ],
+            mtlItems=[
+                {"name": "Flat shading", "type": PropertyWidget.CHECKBOX}
+            ]
+        )
+
+    def material(self, feat):
+        return {
+            "idx": self.mtlManager.getMeshIndex(color=feat.prop(PID.C), opacity=feat.prop(PID.OP), flat=feat.prop(PID.M0))
+        }
 
     def geometry(self, feat, geom):
-        return {"pts": geom.toList(),
-                "r": feat.prop(PID.G0)}
+        return {
+            "pts": geom.toList(),
+            "r": feat.prop(PID.G0)
+        }
 
 
 class CylinderType(PointBasicTypeBase):
 
     name = "Cylinder"
-    pids = [PID.C, PID.OP, PID.G0, PID.G1]
+    pids = [PID.C, PID.OP, PID.G0, PID.G1, PID.M0]
 
     def setupWidgets(self, ppage):
-        ppage.setupWidgets(geomItems=[{"name": "Radius", "defVal": self.defaultValue()},
-                                      {"name": "Height", "defVal": self.defaultValueZ()}])
+        ppage.setupWidgets(
+            geomItems=[
+                {"name": "Radius", "defVal": self.defaultValue()},
+                {"name": "Height", "defVal": self.defaultValueZ()}
+            ],
+            mtlItems=[
+                {"name": "Flat shading", "type": PropertyWidget.CHECKBOX}
+            ]
+        )
+
+    def material(self, feat):
+        return {
+            "idx": self.mtlManager.getMeshIndex(color=feat.prop(PID.C), opacity=feat.prop(PID.OP), flat=feat.prop(PID.M0))
+        }
 
     def geometry(self, feat, geom):
-        r = feat.prop(PID.G0)
-        return {"pts": geom.toList(),
-                "r": r,
-                "h": feat.prop(PID.G1) * self.settings.mapTo3d().zScale}
+        return {
+            "pts": geom.toList(),
+            "r": feat.prop(PID.G0),
+            "h": feat.prop(PID.G1) * self.settings.mapTo3d().zScale
+        }
 
 
 class ConeType(CylinderType):
@@ -120,15 +217,21 @@ class BoxType(PointBasicTypeBase):
     def setupWidgets(self, ppage):
         val = self.defaultValue()
 
-        ppage.setupWidgets(geomItems=[{"name": "Width", "defVal": val},
-                                      {"name": "Depth", "defVal": val},
-                                      {"name": "Height", "defVal": self.defaultValueZ()}])
+        ppage.setupWidgets(
+            geomItems=[
+                {"name": "Width", "defVal": val},
+                {"name": "Depth", "defVal": val},
+                {"name": "Height", "defVal": self.defaultValueZ()}
+            ]
+        )
 
     def geometry(self, feat, geom):
-        return {"pts": geom.toList(),
-                "w": feat.prop(PID.G0),
-                "d": feat.prop(PID.G1),
-                "h": feat.prop(PID.G2) * self.settings.mapTo3d().zScale}
+        return {
+            "pts": geom.toList(),
+            "w": feat.prop(PID.G0),
+            "d": feat.prop(PID.G1),
+            "h": feat.prop(PID.G2) * self.settings.mapTo3d().zScale
+        }
 
 
 class DiskType(PointTypeBase):
@@ -137,18 +240,38 @@ class DiskType(PointTypeBase):
     pids = [PID.C, PID.OP, PID.G0, PID.G1, PID.G2]
 
     def setupWidgets(self, ppage):
-        ppage.setupWidgets(geomItems=[{"name": "Radius", "defVal": self.defaultValue()},
-                                      {"name": "Dip", "label": "Degrees", "valType": WVT.ANGLE, "defVal": 0, "label_field": None},
-                                      {"name": "Dip direction", "label": "Degrees", "valType": WVT.ANGLE, "defVal": 0, "label_field": None}])
+        ppage.setupWidgets(
+            geomItems=[
+                {"name": "Radius", "defVal": self.defaultValue()},
+                {
+                    "name": "Dip",
+                    "label": "Degrees",
+                    "valType": WVT.ANGLE,
+                    "defVal": 0,
+                    "label_field": None
+                },
+                {
+                    "name": "Dip direction",
+                    "label": "Degrees",
+                    "valType": WVT.ANGLE,
+                    "defVal": 0,
+                    "label_field": None
+                }
+            ]
+        )
 
     def material(self, feat):
-        return {"idx": self.mtlManager.getMeshMaterialIndex(feat.prop(PID.C), feat.prop(PID.OP), doubleSide=True)}
+        return {
+            "idx": self.mtlManager.getMeshIndex(color=feat.prop(PID.C), opacity=feat.prop(PID.OP), doubleSide=True)
+        }
 
     def geometry(self, feat, geom):
-        return {"pts": geom.toList(),
-                "r": feat.prop(PID.G0),
-                "d": feat.prop(PID.G1),
-                "dd": feat.prop(PID.G2)}
+        return {
+            "pts": geom.toList(),
+            "r": feat.prop(PID.G0),
+            "d": feat.prop(PID.G1),
+            "dd": feat.prop(PID.G2)
+        }
 
 
 class PlaneType(PointTypeBase):
@@ -158,20 +281,40 @@ class PlaneType(PointTypeBase):
 
     def setupWidgets(self, ppage):
         val = self.defaultValue()
-        ppage.setupWidgets(geomItems=[{"name": "Width", "defVal": val},
-                                      {"name": "Length", "defVal": val},
-                                      {"name": "Dip", "label": "Degrees", "valType": WVT.ANGLE, "defVal": 0, "label_field": None},
-                                      {"name": "Dip direction", "label": "Degrees", "valType": WVT.ANGLE, "defVal": 0, "label_field": None}])
+        ppage.setupWidgets(
+            geomItems=[
+                {"name": "Width", "defVal": val},
+                {"name": "Length", "defVal": val},
+                {
+                    "name": "Dip",
+                    "label": "Degrees",
+                    "valType": WVT.ANGLE,
+                    "defVal": 0,
+                    "label_field": None
+                },
+                {
+                    "name": "Dip direction",
+                    "label": "Degrees",
+                    "valType": WVT.ANGLE,
+                    "defVal": 0,
+                    "label_field": None
+                }
+            ]
+        )
 
     def material(self, feat):
-        return {"idx": self.mtlManager.getMeshMaterialIndex(feat.prop(PID.C), feat.prop(PID.OP), doubleSide=True)}
+        return {
+            "idx": self.mtlManager.getMeshIndex(color=feat.prop(PID.C), opacity=feat.prop(PID.OP), doubleSide=True)
+        }
 
     def geometry(self, feat, geom):
-        return {"pts": geom.toList(),
-                "w": feat.prop(PID.G0),
-                "l": feat.prop(PID.G1),
-                "d": feat.prop(PID.G2),
-                "dd": feat.prop(PID.G3)}
+        return {
+            "pts": geom.toList(),
+            "w": feat.prop(PID.G0),
+            "l": feat.prop(PID.G1),
+            "d": feat.prop(PID.G2),
+            "dd": feat.prop(PID.G3)
+        }
 
 
 # Line
@@ -181,46 +324,74 @@ class LineType(LineTypeBase):
     pids = [PID.C, PID.OP, PID.M0]
 
     def setupWidgets(self, ppage):
-        ppage.setupWidgets(mtlItems=[{"name": "Dashed", "type": PropertyWidget.CHECKBOX}])
+        ppage.setupWidgets(
+            mtlItems=[
+                {"name": "Dashed", "type": PropertyWidget.CHECKBOX}
+            ]
+        )
 
     def material(self, feat):
-        return {"idx": self.mtlManager.getLineIndex(feat.prop(PID.C), feat.prop(PID.OP), feat.prop(PID.M0))}
+        return {
+            "idx": self.mtlManager.getLineIndex(color=feat.prop(PID.C), opacity=feat.prop(PID.OP), dashed=feat.prop(PID.M0))
+        }
 
     def geometry(self, feat, geom):
-        return {"lines": geom.toList(flat=True)}
+        return {
+            "lines": geom.toList(flat=True)
+        }
 
 
 class ThickLineType(LineTypeBase):
 
     name = "Thick Line"
-    pids = [PID.C, PID.OP, PID.M0, PID.M1]
+    pids = [PID.C, PID.OP, PID.G0, PID.M0]
 
     def setupWidgets(self, ppage):
-        ppage.setupWidgets(mtlItems=[{"name": "Thickness", "defVal": 1},
-                                     {"name": "Dashed", "type": PropertyWidget.CHECKBOX}])
+        ppage.setupWidgets(
+            geomItems=[
+                {"name": "Thickness", "defVal": 1}
+            ],
+            mtlItems=[
+                {"name": "Dashed", "type": PropertyWidget.CHECKBOX}
+            ]
+        )
 
     def material(self, feat):
-        return {"idx": self.mtlManager.getMeshLineIndex(feat.prop(PID.C), feat.prop(PID.OP), feat.prop(PID.M0), feat.prop(PID.M1))}
+        return {
+            "idx": self.mtlManager.getMeshLineIndex(feat.prop(PID.C), feat.prop(PID.OP), feat.prop(PID.G0), feat.prop(PID.M0))
+        }
 
     def geometry(self, feat, geom):
-        return {"lines": geom.toList(flat=True)}
+        return {
+            "lines": geom.toList(flat=True)
+        }
 
 
 class PipeType(LineTypeBase):
 
     name = "Pipe"
-    pids = [PID.C, PID.OP, PID.G0]
+    pids = [PID.C, PID.OP, PID.G0, PID.M0]
 
     def setupWidgets(self, ppage):
-        ppage.setupWidgets(geomItems=[{"name": "Radius", "defVal": self.defaultValue()}])
+        ppage.setupWidgets(
+            geomItems=[
+                {"name": "Radius", "defVal": self.defaultValue()}
+            ],
+            mtlItems=[
+                {"name": "Flat shading", "type": PropertyWidget.CHECKBOX}
+            ]
+        )
 
     def material(self, feat):
-        return {"idx": self.mtlManager.getMeshMaterialIndex(feat.prop(PID.C), feat.prop(PID.OP))}
+        return {
+            "idx": self.mtlManager.getMeshIndex(color=feat.prop(PID.C), opacity=feat.prop(PID.OP), flat=feat.prop(PID.M0))
+        }
 
     def geometry(self, feat, geom):
-        r = feat.prop(PID.G0)
-        return {"lines": geom.toList(),
-                "r": r}
+        return {
+            "lines": geom.toList(),
+            "r": feat.prop(PID.G0)
+        }
 
 
 class ConeLineType(PipeType):
@@ -235,16 +406,24 @@ class BoxLineType(LineTypeBase):
 
     def setupWidgets(self, ppage):
         val = self.defaultValue()
-        ppage.setupWidgets(geomItems=[{"name": "Width", "defVal": val},
-                                      {"name": "Height", "defVal": val}])
+        ppage.setupWidgets(
+            geomItems=[
+                {"name": "Width", "defVal": val},
+                {"name": "Height","defVal": val}
+            ]
+        )
 
     def material(self, feat):
-        return {"idx": self.mtlManager.getMeshMaterialIndex(feat.prop(PID.C), feat.prop(PID.OP))}
+        return {
+            "idx": self.mtlManager.getMeshIndex(color=feat.prop(PID.C), opacity=feat.prop(PID.OP))
+        }
 
     def geometry(self, feat, geom):
-        return {"lines": geom.toList(),
-                "w": feat.prop(PID.G0),
-                "h": feat.prop(PID.G1)}
+        return {
+            "lines": geom.toList(),
+            "w": feat.prop(PID.G0),
+            "h": feat.prop(PID.G1)
+        }
 
 
 class WallType(LineTypeBase):
@@ -256,11 +435,15 @@ class WallType(LineTypeBase):
         ppage.setupWidgets(alt2=True)
 
     def material(self, feat):
-        return {"idx": self.mtlManager.getMeshFlatMaterialIndex(feat.prop(PID.C), feat.prop(PID.OP), doubleSide=True)}
+        return {
+            "idx": self.mtlManager.getMeshIndex(color=feat.prop(PID.C), opacity=feat.prop(PID.OP), flat=True, doubleSide=True)
+        }
 
     def geometry(self, feat, geom):
-        return {"lines": geom.toList(flat=True),
-                "bh": feat.prop(PID.ALT2) * self.settings.mapTo3d().zScale}
+        return {
+            "lines": geom.toList(flat=True),
+            "bh": feat.prop(PID.ALT2) * self.settings.mapTo3d().zScale
+        }
 
 
 # Polygon
@@ -269,16 +452,49 @@ class PolygonType(PolygonTypeBase):
     """3d polygon support: yes"""
 
     name = "Polygon"
-    pids = [PID.C, PID.OP]
+    pids = [PID.C, PID.OP, PID.M0, PID.M1]
+
+    def __init__(self, settings, mtlManager=None):
+        super().__init__(settings, mtlManager)
+        self._texturePaths = {}
+
+    def texturePath(self, feat):
+        path = feat.prop(PID.M0)
+        if not isinstance(path, str) or not path.strip():
+            return None
+
+        # Validate once per build, rather than once per triangle/feature. An
+        # unreadable image otherwise becomes an empty data URI and a black mesh.
+        if path not in self._texturePaths:
+            readable = os.path.isfile(path) and QImageReader(path).canRead()
+            self._texturePaths[path] = path if readable else None
+            if not readable:
+                logger.warning(f"Cannot read polygon texture '{path}'; using the QGIS fill color.")
+        return self._texturePaths[path]
 
     def setupWidgets(self, ppage):
-        ppage.setupWidgets()
+        ppage.setupWidgets(mtlItems=[
+            {"name": "Texture Image", "type": PropertyWidget.FILEPATH, 
+             "filterString": "Images (*.png *.jpg *.jpeg *.gif *.bmp *.tif *.tiff);;All files (*.*)",
+             "allowURL": True},
+            {"name": "Reverse UV Mapping", "type": PropertyWidget.CHECKBOX, "defVal": False}
+        ])
 
     def material(self, feat):
-        return {"idx": self.mtlManager.getMeshFlatMaterialIndex(feat.prop(PID.C), feat.prop(PID.OP), True)}
+        texture_path = self.texturePath(feat)
+        if texture_path:
+            return {"idx": self.mtlManager.getImageFileIndex(texture_path, feat.prop(PID.OP), doubleSide=True, shading=False)}
+        return {"idx": self.mtlManager.getMeshIndex(color=feat.prop(PID.C), opacity=feat.prop(PID.OP), flat=True, doubleSide=True)}
 
-    def geometry(self, feat, geom):
+    def geometry(self, feat, geom: TINGeometry):
         g = geom.toDict(flat=True)
+        
+        # Add UV mapping flag for texture application
+        texture_path = self.texturePath(feat)
+        if texture_path:
+            g["autoUV"] = True
+            g["reverseUV"] = feat.prop(PID.M1) or False
+        
         return g
 
 
@@ -290,20 +506,28 @@ class ExtrudedType(PolygonTypeBase):
     pids = [PID.C, PID.C2, PID.OP, PID.G0]
 
     def setupWidgets(self, ppage):
-        ppage.setupWidgets(geomItems=[{"name": "Height", "defVal": self.defaultValueZ()}],
-                           color2={"name": "Edge color",
-                                   "itemText": {None: "No edge"},
-                                   "defVal": None})
+        ppage.setupWidgets(
+            geomItems=[
+                {"name": "Height", "defVal": self.defaultValueZ()}
+            ],
+            color2={
+                "name": "Edge color",
+                "itemText": {None: "No edge"},
+                "defVal": None
+            }
+        )
 
     def material(self, feat):
-        mtl = {"idx": self.mtlManager.getMeshMaterialIndex(feat.prop(PID.C), feat.prop(PID.OP))}
+        mtl = {
+            "idx": self.mtlManager.getMeshIndex(color=feat.prop(PID.C), opacity=feat.prop(PID.OP))
+        }
 
         # edges
         if feat.prop(PID.C2) is not None:
-            mtl["edge"] = self.mtlManager.getLineIndex(feat.prop(PID.C2), feat.prop(PID.OP))
+            mtl["edge"] = self.mtlManager.getLineIndex(color=feat.prop(PID.C2), opacity=feat.prop(PID.OP))
         return mtl
 
-    def geometry(self, feat, geom):
+    def geometry(self, feat, geom: PolygonGeometry):
         return {
             "polygons": geom.toList2(),
             "centroids": geom.centroids,
@@ -316,29 +540,34 @@ class OverlayType(PolygonTypeBase):
     """3d polygon support: no"""
 
     name = "Overlay"
-    pids = [PID.C, PID.C2, PID.OP]
+    pids = [PID.C, PID.C2, PID.OP, PID.M0]
 
     def setupWidgets(self, ppage):
-        ppage.setupWidgets(color2={"name": "Border color",
-                                   "itemText": {None: "No border"},
-                                   "defVal": None})
+        ppage.setupWidgets(
+            color2={
+                "name": "Border color",
+                "itemText": {
+                    None: "No border"
+                },
+                "defVal": None
+            },
+            mtlItems=[
+                {"name": "Flat shading", "type": PropertyWidget.CHECKBOX}
+            ]
+        )
 
     def material(self, feat):
-        mtl = {"idx": self.mtlManager.getMeshMaterialIndex(feat.prop(PID.C), feat.prop(PID.OP), True)}
+        mtl = {
+            "idx": self.mtlManager.getMeshIndex(color=feat.prop(PID.C), opacity=feat.prop(PID.OP), flat=feat.prop(PID.M0), doubleSide=True)
+        }
 
         # border
         if feat.prop(PID.C2) is not None:
-            mtl["brdr"] = self.mtlManager.getLineIndex(feat.prop(PID.C2), feat.prop(PID.OP))
+            mtl["brdr"] = self.mtlManager.getLineIndex(color=feat.prop(PID.C2), opacity=feat.prop(PID.OP))
         return mtl
 
-    def geometry(self, feat, geom):
-        g = geom.toDict(flat=True)  # TINGeometry
-
-        # border
-        if feat.prop(PID.C2) is not None:
-            g["brdr"] = [bnds.toList(flat=True) for bnds in geom.bnds_list]
-
-        return g
+    def geometry(self, feat, geom: TINGeometry):
+        return geom.toDict(flat=True)
 
 
 # BillboardType
@@ -350,9 +579,17 @@ class BillboardType(PointTypeBase):
     def setupWidgets(self, ppage):
         filterString = "Images (*.png *.jpg *.gif *.bmp);;All files (*.*)"
 
-        ppage.setupWidgets(filepath={"name": "Image file", "filterString": filterString, "allowURL": True},
-                           geomItems=[{"name": "Size", "valType": WVT.OTHERS, "defVal": 1}],
-                           color=False)
+        ppage.setupWidgets(
+            filepath={
+                "name": "Image file",
+                "filterString": filterString,
+                "allowURL": True
+            },
+            geomItems=[
+                {"name": "Size", "valType": WVT.OTHERS, "defVal": 1}
+            ],
+            color=False
+        )
 
     def material(self, feat):
         if feat.prop(PID.PATH):
@@ -360,49 +597,13 @@ class BillboardType(PointTypeBase):
         return None
 
     def geometry(self, feat, geom):
-        return {"pts": geom.toList(),
-                "size": feat.prop(PID.G0)}
+        return {
+            "pts": geom.toList(),
+            "size": feat.prop(PID.G0)
+        }
 
 
 # ModelFileType
-class ModelFileType(PointTypeBase):
-
-    name = "3D Model"
-    pids = [PID.PATH, PID.G0, PID.G1, PID.G2, PID.G3, PID.G4]
-    experimental = True
-
-    def __init__(self, settings, modelManager=None):
-        PointTypeBase.__init__(self, settings)
-        self.modelManager = modelManager
-
-    def setupWidgets(self, ppage):
-        filterString = "Model files (*.dae *.gltf *.glb);;All files (*.*)"
-
-        ppage.setupWidgets(filepath={"name": "Model file", "filterString": filterString, "allowURL": True},
-                           geomItems=[{"name": "Scale", "defVal": 1},
-                                      {"name": "Rotation (x)", "label": "Degrees", "valType": WVT.ANGLE, "defVal": 0},
-                                      {"name": "Rotation (y)", "label": "Degrees", "valType": WVT.ANGLE, "defVal": 0},
-                                      {"name": "Rotation (z)", "label": "Degrees", "valType": WVT.ANGLE, "defVal": 0},
-                                      {"name": "Rotation order", "type": PropertyWidget.COMBOBOX,
-                                       "defVal": "XYZ", "items": ["XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"]}],
-                           color=False,
-                           opacity=False)
-
-    def model(self, feat):
-        if feat.prop(PID.PATH):
-            return self.modelManager.modelIndex(feat.prop(PID.PATH))
-        return None
-
-    def geometry(self, feat, geom):
-        d = {"pts": geom.toList(),
-             "rotateX": feat.prop(PID.G1),
-             "rotateY": feat.prop(PID.G2),
-             "rotateZ": feat.prop(PID.G3),
-             "scale": feat.prop(PID.G0)}
-
-        if feat.prop(PID.G4) != "XYZ":    # added in 2.4
-            d["rotateO"] = feat.prop(PID.G4)
-        return d
 
 
 class ObjectType:
@@ -416,7 +617,6 @@ class ObjectType:
     Plane = PlaneType
     Point = PointType
     Billboard = BillboardType
-    ModelFile = ModelFileType
 
     # line
     Line = LineType
@@ -431,11 +631,11 @@ class ObjectType:
     Extruded = ExtrudedType
     Overlay = OverlayType
 
-    Grouped = {LayerType.POINT: [SphereType, CylinderType, ConeType, BoxType, DiskType,
-                                 PlaneType, PointType, BillboardType, ModelFileType],
-               LayerType.LINESTRING: [LineType, ThickLineType, PipeType, ConeLineType, BoxLineType, WallType],
-               LayerType.POLYGON: [PolygonType, ExtrudedType, OverlayType]
-               }
+    Grouped = {
+        LayerType.POINT: [SphereType, CylinderType, ConeType, BoxType, DiskType, PlaneType, PointType, BillboardType],
+        LayerType.LINESTRING: [LineType, ThickLineType, PipeType, ConeLineType, BoxLineType, WallType],
+        LayerType.POLYGON: [PolygonType, ExtrudedType, OverlayType]
+    }
 
     @classmethod
     def typesByGeomType(cls, geom_type):

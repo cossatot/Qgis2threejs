@@ -1,17 +1,16 @@
-# Data Source
+# Legacy manual regression data
 
-* dem_srtm30.tif
+The automated tests generate their own terrain, earthquake and textured polygon
+fixtures in `tests/live_fixture.py`. They do not depend on this directory.
 
-  Made from SRTM 30 data.  
-  http://dds.cr.usgs.gov/srtm/version2_1/SRTM30/e100n40/
+These upstream samples are retained for manual inspection of supported layers
+using the current Styx3D controls:
 
-* shadedrelief_srtm3.tif
+- `testproject1/`: point, line and polygon CSV layers, elevation/map rasters, a
+  QGIS project. Project CRS: EPSG:2450.
+- `testproject3/`: mountain polygons, elevation raster, a QGIS project.
 
-  Made from SRTM 3 data. Small voids were filled using gdal_fillnodata.py. The resolution was reduced.  
-  http://dds.cr.usgs.gov/srtm/version2_1/SRTM3/
-
-
-* ne_10m_railroads.csv
-
-  A part of Natual Earth Railroads data (ne_10m_railroads.shp).  
-  http://www.naturalearthdata.com/
+Open the `.qgs` project in QGIS and repair any historical external paths before
+using it. Configure the scene in Styx3D and save the QGIS project. These samples
+are not Styx3D defaults or evidence of automated test coverage. The obsolete point-cloud/animation project and old Qt test harness
+have been removed; their originals remain in Git history.

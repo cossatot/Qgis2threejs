@@ -4,43 +4,41 @@
 # begin: 2015-03-02
 
 # general
-PLUGIN_NAME = "Qgis2threejs"
-PLUGIN_VERSION = "2.8"
-PLUGIN_VERSION_INT = 20800
+PLUGIN_NAME = "Styx3D"
+PLUGIN_VERSION = "0.1.4"
+PLUGIN_VERSION_INT = 104
+UPSTREAM_VERSION = "3.3"
+
+
+# dem layer
+GRID_DEM_OUTPUT_MODE = "grid"       # "grid" or "mesh"
 
 # vector layer
-FEATURES_PER_BLOCK = 50   # max number of features in a data block
+FEATURES_PER_BLOCK = 500    # max number of features in a data block
 
-# multi-threading
-RUN_CNTLR_IN_BKGND = True    # If True, controller runs in a worker thread
-
-# processing export
-P_OPEN_DIRECTORY = True
-
-# debug
-DEBUG_MODE = 1
-# 0. no debug info
-# 1. JS console, qDebug
-# 2. JS console, qDebug, log file, "debug" element
+# threading
+RUN_BLDR_IN_BKGND = True    # If True, builders run in a worker thread
 
 
+# debugging and testing
+DEBUG_MODE = 0
+# 1: console logging; 2: schema validation; 3: file logging
+
+IS_TESTING = False                      # logger configuration
+
+# default scene settings
 class DEF_SETS:
 
-    # default export settings
-
-    TEMPLATE = "3DViewer.html"
 
     # world
     Z_EXAGGERATION = 1.0
     Z_SHIFT = 0
 
-    CONTROLS = "OrbitControls.js"    # last selected one has priority
+    CONTROLS = "Map"    # last selected one has priority
 
     # dem
-    SIDE_COLOR = "#ccbbaa"
-    EDGE_COLOR = "#000000"
-    WIREFRAME_COLOR = "#000000"
     TEXTURE_SIZE = 1024
+    SIDE_COLOR = "#ccbbaa"
     Z_BOTTOM = 0
 
     # vector
@@ -49,6 +47,3 @@ class DEF_SETS:
     OTL_COLOR = "#ffffff"
     BG_COLOR = "#b0ffffff"
     CONN_COLOR = "#c0c0d0"
-
-    # animation
-    ANM_DURATION = 2000     # msec

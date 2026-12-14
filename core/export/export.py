@@ -1,378 +1,99 @@
-# -*- coding: utf-8 -*-
-# (C) 2014 Minoru Akagi
+# (C) 2014 Minoru Akagi; Styx3D contributors
 # SPDX-License-Identifier: GPL-2.0-or-later
-# begin: 2014-01-16
-
+"""Build a portable web viewer archive using the shared scene builders."""
 import json
 import os
-
-from qgis.PyQt.QtCore import QDir, QEventLoop, QFileInfo, QSize
-from qgis.PyQt.QtGui import QImage, QPainter
+from pathlib import Path
+import tempfile
+import zipfile
 
 from ..build.builder import ThreeJSBuilder, LayerBuilderFactory
-from ..build.dem.builder import DEMLayerBuilder
-from ..build.vector.builder import VectorLayerBuilder
-from ..build.pointcloud.builder import PointCloudLayerBuilder
-from ..const import LayerType, Script
-from ..exportsettings import ExportSettings
-from ..controller.q3dcontroller import Q3DController
-from ..controller.q3dinterface import Q3DInterface
-from ...conf import DEBUG_MODE, PLUGIN_VERSION
-from ...gui.q3dview import Q3DWebPage
-from ...utils import hex_color
-from ... import utils
+from ..build.datamanager.image import ImageManager
+from ..exportsettings import BuildDEMOptions
+from ..storagelocation import StorageLocation
+from ...utils.basic import pluginDir
+from ...utils.js import int_color
 
 
-class ThreeJSExporter(ThreeJSBuilder):
+def export_web(settings, filename, progress=None):
+    """Export enabled QGIS layers, assets and runtime as a self-contained ZIP.
 
-    def __init__(self, settings=None, progress=None, log=None):
-        ThreeJSBuilder.__init__(self, settings or ExportSettings(), progress, log)
-
-        self._index = -1
-
-        self.modelManagers = []
-
-    def loadSettings(self, filename=None):
-        self.settings.loadSettingsFromFile(filename)
-
-    def setMapSettings(self, settings):
-        self.settings.setMapSettings(settings)
-
-    def export(self, filename=None, cancelSignal=None):
-        if filename:
-            self.settings.setOutputFilename(filename)
-
-        config = self.settings.templateConfig()
-
-        # create output data directory if not exists
-        dataDir = self.settings.outputDataDirectory()
-        if not QDir(dataDir).exists():
-            QDir().mkpath(dataDir)
-
-        # export the scene and its layers
-        json_object = self.buildScene(cancelSignal=cancelSignal)
-
-        if self.canceled:
-            return False
-
-        # animation
-        if self.settings.isAnimationEnabled():
-            json_object["animation"] = self.settings.animationData(export=True, warning_log=self.warning_log)
-
-        if self.settings.localMode:
-            with open(os.path.join(dataDir, "scene.js"), "w", encoding="utf-8") as f:
-                f.write("app.loadJSONObject(")
-                json.dump(json_object, f, indent=2)
-                f.write('); window.setTimeout(function () { app.dispatchEvent({type: "sceneLoaded"}); }, 0);')
-        else:
-            with open(os.path.join(dataDir, "scene.json"), "w", encoding="utf-8") as f:
-                json.dump(json_object, f, indent=2 if DEBUG_MODE else None)
-
-        narration = self.settings.narrations(warning_log=self.warning_log)
-
-        # copy files
-        files = narration["files"]
-        if files:
-            self.progress(90, "Copying image files used in narrative content...")
-
-            img_dir = os.path.join(self.settings.outputDataDirectory(), "img")
-            QDir().mkpath(img_dir)
-
-            for f in files:
-                if utils.copyFile(f, os.path.join(img_dir, os.path.basename(f)), overwrite=True):
-                    self.log("Copied {}.".format(f))
-                else:
-                    self.log("Failed to copy {}.".format(f), warning=True)
-
-        self.progress(95, "Copying library files...")
-        utils.copyFiles(self.filesToCopy(), self.settings.outputDirectory())
-
-        # options in html file
-        options = []
-
-        # scene
-        sp = self.settings.sceneProperties()
-        if sp.get("radioButton_Color"):
-            options.append("Q3D.Config.bgColor = {0};".format(hex_color(sp.get("colorButton_Color", 0), prefix="0x")))
-
-        if not self.settings.coordDisplay():
-            options.append("Q3D.Config.coord.visible = false;")
-
-        if self.settings.isCoordLatLon():
-            options.append("Q3D.Config.coord.latlon = true;")
-
-        # camera
-        if self.settings.isOrthoCamera():
-            options.append("Q3D.Config.orthoCamera = true;")
-
-        # web export options
-        opts = self.settings.options()
-        if opts:
-            for key in opts:
-                options.append("Q3D.Config.{0} = {1};".format(key, utils.pyobj2js(self.settings.option(key))))
-
-        # North arrow
-        p = self.settings.widgetProperties("NorthArrow")
-        if p.get("visible"):
-            options.append("Q3D.Config.northArrow.enabled = true;")
-            options.append("Q3D.Config.northArrow.color = {0};".format(hex_color(p.get("color", 0), prefix="0x")))
-
-        # read html template
-        with open(config["path"], "r", encoding="utf-8") as f:
-            html = f.read()
-
-        mapping = {
-            "title": self.settings.title(),
-            "options": "\n".join(options),
-            "scripts": "\n".join(self.scripts()),
-            "scenefile": "./data/{0}/scene.{1}".format(self.settings.outputFileTitle(), "js" if self.settings.localMode else "json"),
-            "header": self.settings.headerLabel(),
-            "footer": self.settings.footerLabel(),
-            "narration": narration["html"],
-            "version": PLUGIN_VERSION
+    Build in a temporary directory so a failed export leaves the destination
+    untouched. The live settings and layer properties are never modified.
+    """
+    settings = settings.clone()
+    settings.isPreview = False
+    settings.requiresJsonSerializable = True
+    with tempfile.TemporaryDirectory(prefix='styx3d-export-') as temp:
+        root = Path(temp)
+        data_dir = root / 'data'
+        data_dir.mkdir()
+        scene = ThreeJSBuilder(None).buildScene(settings)
+        scene['layers'] = []
+        images = ImageManager(settings.mapSettings)
+        layers = settings.layers(export_only=True)
+        for i, layer in enumerate(layers):
+            if progress:
+                progress(i, len(layers), f'Exporting {layer.name}…')
+            destination = StorageLocation(str(data_dir), './data/', f'{i}_')
+            builder = LayerBuilderFactory[layer.type](
+                layer.clone(), settings, images, BuildDEMOptions(allMaterials=True), destination)
+            data = builder.build(build_contents=True)
+            if data:
+                scene['layers'].append(data)
+        (data_dir / 'scene.json').write_text(json.dumps(scene), encoding='utf-8')
+        sp = settings.sceneProperties()
+        config = {
+            'orthoCamera': settings.isOrthoCamera(),
+            'navigation': {'enabled': settings.isNavigationEnabled()},
+            'coord': {'visible': settings.coordDisplay(), 'latlon': settings.isCoordLatLon()},
+            'outline': settings.useOutlineEffect(),
         }
-        for key, value in mapping.items():
-            html = html.replace("${" + key + "}", value)
-
-        # write to html file
-        with open(self.settings.outputFileName(), "w", encoding="utf-8") as f:
-            f.write(html)
-
-        return True
-
-    def nextLayerIndex(self):
-        self._index += 1
-        return self._index
-
-    def buildLayer(self, layer, cancelSignal=None):
-        title = utils.abchex(self.nextLayerIndex())
-
-        if self.settings.localMode:
-            pathRoot = urlRoot = None
-        else:
-            pathRoot = os.path.join(self.settings.outputDataDirectory(), title)
-            urlRoot = "./data/{0}/{1}".format(self.settings.outputFileTitle(), title)
-
-        layer = layer.clone()
-        layer.opt.allMaterials = True
-
-        builder_cls = LayerBuilderFactory.get(layer.type, VectorLayerBuilder)
-        builder = builder_cls(self.settings, layer, self.imageManager, pathRoot, urlRoot, log=self.log)
-        if builder_cls == VectorLayerBuilder:
-            self.modelManagers.append(builder.modelManager)
-        return builder.build(True, cancelSignal)
-
-    def filesToCopy(self):
-        # three.js library
-        files = [{"dirs": ["web/js/lib/threejs"]}]
-
-        # controls
-        files.append({"files": ["web/js/lib/threejs/controls/" + self.settings.controls()], "dest": "threejs"})
-
-        if self.settings.isNavigationEnabled():
-            files.append({"files": ["web/js/lib/threejs/editor/ViewHelper.js"], "dest": "threejs"})
-
-        # outline effect
-        if self.settings.useOutlineEffect():
-            files.append({"files": ["web/js/lib/threejs/effects/OutlineEffect.js"], "dest": "threejs"})
-
-        # template specific files
-        config = self.settings.templateConfig()
-        for f in config.get("files", "").strip().split(","):
-            p = f.split(">")
-            fs = {"files": [p[0]]}
-            if len(p) > 1:
-                fs["dest"] = p[1]
-            files.append(fs)
-
-        for d in config.get("dirs", "").strip().split(","):
-            p = d.split(">")
-            ds = {"dirs": [p[0]], "subdirs": True}
-            if len(p) > 1:
-                ds["dest"] = p[1]
-            files.append(ds)
-
-        # proj4js
-        if self.settings.isCoordLatLon():
-            files.append({"dirs": ["web/js/lib/proj4js"]})
-
-        # layer-specific dependencies
-        wl = pc = True
-        for layer in [lyr for lyr in self.settings.layers() if lyr.visible]:  # HACK: lyr.export
-            if layer.type == LayerType.LINESTRING:
-                if layer.properties.get("comboBox_ObjectType") == "Thick Line" and wl:
-                    files.append({"dirs": ["web/js/lib/meshline"]})
-                    wl = False
-
-            elif layer.type == LayerType.POINTCLOUD and pc:
-                files.append({"dirs": ["web/js/lib/potree-core"], "subdirs": True})
-                files.append({"files": ["web/js/pointcloudlayer.js"]})
-                pc = False
-
-        # model loades and model files
-        for manager in self.modelManagers:
-            for f in manager.filesToCopy():
-                if f not in files:
-                    files.append(f)
-
-        # animation
-        if self.settings.isAnimationEnabled():
-            files.append({"dirs": ["web/js/lib/tweenjs"]})
-
-        return files
-
-    def scripts(self):
-        files = []
-
-        # three.js and controls
-        files.append("./threejs/three.min.js")
-        files.append("./threejs/{}".format(self.settings.controls()))
-
-        if self.settings.isNavigationEnabled():
-            files.append("./threejs/ViewHelper.js")
-
-        # outline effect
-        if self.settings.useOutlineEffect():
-            files.append("./threejs/OutlineEffect.js")
-
-        # html template config
-        config = self.settings.templateConfig()
-        s = config.get("scripts", "").strip()
-        if s:
-            files += s.split(",")
-
-        # proj4.js
-        if self.settings.isCoordLatLon():    # display coordinates in latitude and longitude format
-            proj4 = "./proj4js/proj4.js"
-            if proj4 not in files:
-                files.append(proj4)
-
-        # animation
-        if self.settings.isAnimationEnabled():
-            files.append("./tweenjs/tween.js")
-
-        # Qgis2threejs.js
-        files.append("./Qgis2threejs.js")
-
-        # layer-specific dependencies
-        wl = pc = True
-        for layer in [lyr for lyr in self.settings.layers() if lyr.visible]:
-            if layer.type == LayerType.LINESTRING:
-                if layer.properties.get("comboBox_ObjectType") == "Thick Line" and wl:
-                    files.append("./meshline/THREE.MeshLine.js")
-                    wl = False
-            elif layer.type == LayerType.POINTCLOUD and pc:
-                files.append("./potree-core/potree.min.js")
-                files.append("./pointcloudlayer.js")
-                pc = False
-
-        # model loaders
-        for manager in self.modelManagers:
-            for f in manager.scripts():
-                if f not in files:
-                    files.append(f)
-
-        return ['<script src="%s"></script>' % fn for fn in files]
-
-    def warning_log(self, msg):
-        self.log(msg, warning=True)
-
-
-class BridgeExporterBase:
-
-    def __init__(self, settings=None):
-        self.settings = settings or ExportSettings()
-        self.settings.isPreview = True
-
-        self.page = Q3DWebPage()
-        self.iface = Q3DInterface(self.settings, self.page)
-        self.iface.statusMessage.connect(self.iface.showStatusMessage)
-
-        self.controller = Q3DController(self.settings)
-        self.controller.connectToIface(self.iface)
-
-    def loadSettings(self, filename=None):
-        self.settings.loadSettingsFromFile(filename)
-
-    def setMapSettings(self, settings):
-        self.settings.setMapSettings(settings)
-
-    def initWebPage(self, width, height):
-        loop = QEventLoop()
-        self.page.ready.connect(loop.quit)
-        self.page.setViewportSize(QSize(width, height))
-
-        if self.page.mainFrame().url().isEmpty():
-            self.page.setup(self.settings)
-        else:
-            self.page.reload()
-
-        loop.exec()
-
-    def mkdir(self, filename):
-        dir = QFileInfo(filename).dir()
-        if not dir.exists():
-            QDir().mkpath(dir.absolutePath())
-
-
-class ImageExporter(BridgeExporterBase):
-
-    def render(self, cameraState=None, cancelSignal=None):
-        if self.page is None:
-            return QImage(), "page not ready"
-
-        # set camera position and camera target
-        if cameraState:
-            self.page.setCameraState(cameraState)
-
-        # build scene
-        self.controller.buildScene(update_extent=False)
-
-        err = self.page.waitForSceneLoaded(cancelSignal)
-
-        # header and footer labels
-        self.page.runScript('setHFLabel(pyData())', data=self.settings.widgetProperties("Label"))
-
-        # render scene
-        size = self.page.viewportSize()
-        image = QImage(size.width(), size.height(), QImage.Format.Format_ARGB32_Premultiplied)
-        painter = QPainter(image)
-        self.page.mainFrame().render(painter)
-        painter.end()
-        return image, err
-
-    def export(self, filename, cameraState=None, cancelSignal=None):
-        # prepare output directory
-        self.mkdir(filename)
-
-        image, err = self.render(cameraState, cancelSignal)
-        image.save(filename)
-        return err
-
-
-class ModelExporter(BridgeExporterBase):
-
-    def __init__(self, settings=None):
-        super().__init__(settings)
-        self.settings.jsonSerializable = True
-
-    def initWebPage(self, width, height):
-        super().initWebPage(width, height)
-        self.page.loadScriptFile(Script.GLTFEXPORTER)
-
-    def export(self, filename, cancelSignal=None):
-        if self.page is None:
-            return "page not ready"
-
-        # prepare output directory
-        self.mkdir(filename)
-
-        # build scene
-        self.controller.buildScene(update_extent=False)
-
-        err = self.page.waitForSceneLoaded(cancelSignal)
-
-        # save model
-        self.page.runScript("saveModelAsGLTF('{0}')".format(filename.replace("\\", "\\\\")))
-
-        return err
+        if sp.get('radioButton_Color'):
+            config['bgColor'] = int_color(sp.get('colorButton_Color', 0))
+        north = settings.widgetProperties('NorthArrow')
+        config['northArrow'] = {'enabled': bool(north.get('visible')), 'color': int_color(north.get('color', 0))}
+        pos, target = settings.cameraPose()
+        if pos and target:
+            config['viewpoint'] = {'preset': {
+                'pos': dict(zip(('x', 'y', 'z'), (pos.x(), pos.y(), pos.z()))),
+                'lookAt': dict(zip(('x', 'y', 'z'), (target.x(), target.y(), target.z())))}}
+        (data_dir / 'config.json').write_text(json.dumps({
+            'conf': config, 'controls': settings.controls(),
+            'header': settings.headerLabel(), 'footer': settings.footerLabel()
+        }), encoding='utf-8')
+        web = Path(pluginDir('web'))
+        html = (web / 'preview.html').read_text(encoding='utf-8')
+        html = html.replace('./js/dist/browserbridge.js', './js/dist/standalone.js')
+        html = html.replace('  import * as exports from "./js/dist/preview.js";\n  Object.assign(globalThis, exports);', '')
+        html = html.replace('<button id="qgis-controls" type="button">Layers &amp; scene settings (QGIS)</button>',
+                            '<button id="layerbtn" type="button">Layers</button>')
+        html = html.replace('<div id="view"></div>', '<div id="view"></div><div id="layerpanel"></div>')
+        (root / 'index.html').write_text(html, encoding='utf-8')
+        (root / 'README.txt').write_text(
+            'Styx3D web export\n\nExtract this entire archive. In its folder, run:\n'
+            '  python3 -m http.server 8000 --bind 127.0.0.1\n'
+            'Then open http://127.0.0.1:8000/ in a WebGL2 browser.\n'
+            'You can also upload the folder to a static web host. QGIS is not required.\n'
+            'Opening index.html directly as a file is not supported.\n', encoding='utf-8')
+        # Write beside the target, then atomically replace it on success.
+        fd, staged = tempfile.mkstemp(suffix='.zip', dir=Path(filename).resolve().parent)
+        os.close(fd)
+        try:
+            with zipfile.ZipFile(staged, 'w', zipfile.ZIP_DEFLATED) as archive:
+                for path in root.rglob('*'):
+                    if path.is_file():
+                        archive.write(path, path.relative_to(root).as_posix())
+                for directory in ('css', 'help', 'js/lib', 'js/dist'):
+                    for path in (web / directory).rglob('*'):
+                        if path.is_file() and path.suffix != '.map':
+                            if directory == 'js/dist' and path.name not in (
+                                    'Styx3D.js', 'preview.js', 'browserbridge.js', 'standalone.js'):
+                                continue
+                            archive.write(path, path.relative_to(web).as_posix())
+                archive.write(web / 'styx3d_icon_128.png', 'styx3d_icon_128.png')
+                archive.write(pluginDir('LICENSE'), 'LICENSE')
+            os.replace(staged, filename)
+        finally:
+            if os.path.exists(staged):
+                os.unlink(staged)

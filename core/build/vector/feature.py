@@ -15,6 +15,7 @@ LayerType2GeomClass = {
 
 
 class Feature:
+    """Represents a feature with 3D geometry. Generated from a QgsFeature and passed to the builder."""
 
     def __init__(self, vlayer, geom, props, attrs=None):
 
@@ -25,7 +26,7 @@ class Feature:
         self.props = props          # a dict
         self.attributes = attrs     # a list or None
 
-        self.material = self.model = None
+        self.material = None
 
     def clipGeometry(self, extent):
         r = extent.rotation()
@@ -58,27 +59,13 @@ class Feature:
                                                    centroidPerPolygon=True)
 
         # Overlay
-        border = bool(self.prop(PID.C2) is not None)
         if grid is None:
             # absolute z coordinate
-            g = TINGeometry.fromQgsGeometry(self.geom, zf, transform_func, drop_z=True)
-            if border:
-                g.bnds_list = PolygonGeometry.fromQgsGeometry(self.geom, zf, transform_func).toLineGeometryList()
-            return g
+            return TINGeometry.fromQgsGeometry(self.geom, zf, transform_func, drop_z=True, ccw2d=True)
 
         # relative to DEM
-        transform_func = mapTo3d.transform
-
-        if baseExtent.rotation():
-            self.geom.rotate(baseExtent.rotation(), baseExtent.center())
-
         polys = grid.splitPolygon(self.geom)
-        g = TINGeometry.fromQgsGeometry(polys, zf, transform_func, use_earcut=True)
-
-        if border:
-            bnds = grid.segmentizeBoundaries(self.geom)
-            g.bnds_list = [LineGeometry.fromQgsGeometry(bnd, zf, transform_func, useZM=VectorGeometry.UseZ) for bnd in bnds]
-        return g
+        return TINGeometry.fromQgsGeometry(polys, zf, transform_func, ccw2d=True)
 
     def prop(self, pid, def_val=None):
         return self.props.get(pid, def_val)

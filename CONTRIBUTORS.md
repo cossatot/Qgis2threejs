@@ -3,6 +3,14 @@ Contributors
 
 Many thanks to all the contributors!
 
+### Styx3D and cross-section texture work
+
+* Richard Styron
+* Loic Bachelot
+
+
+### Original QGIS2ThreeJS
+
 * Célian https://github.com/kostar111
 * Olivier Dalang https://github.com/olivierdalang
 * Josef K https://github.com/jkall

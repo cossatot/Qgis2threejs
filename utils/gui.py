@@ -2,28 +2,60 @@
 # (C) 2022 Minoru Akagi
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-from qgis.PyQt.QtCore import QDir
-from qgis.PyQt.QtWidgets import QDialog, QDialogButtonBox, QFileDialog, QVBoxLayout
+import os
+from qgis.PyQt.QtCore import QDir, QUrl, QUrlQuery
+from qgis.PyQt.QtGui import QDesktopServices, QIcon
+from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox, QStyle
+from qgis.core import QgsApplication
 
-from qgis.gui import QgsCompoundColorWidget
+from .basic import pluginDir, pluginIconPath
+from ..conf import PLUGIN_NAME
 
 
-def selectColor(parent=None):
-    dlg = QDialog(parent)
-    dlg.setWindowTitle("Select a color")
-    dlg.setLayout(QVBoxLayout())
+def openDirectory(dir_path):
+    """Open a directory in the OS default file manager."""
+    return QDesktopServices.openUrl(QUrl.fromLocalFile(dir_path))
 
-    widget = QgsCompoundColorWidget()
-    widget.setAllowOpacity(False)
-    dlg.layout().addWidget(widget)
 
-    buttonBox = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-    buttonBox.accepted.connect(dlg.accept)
-    buttonBox.rejected.connect(dlg.reject)
-    dlg.layout().addWidget(buttonBox)
+def openFile(file_path):
+    """Open a file using the default application associated with the file type."""
+    return QDesktopServices.openUrl(QUrl.fromLocalFile(file_path))
 
-    if dlg.exec():
-        return widget.color()
+
+def openUrl(url):
+    """Open a URL using the default browser.
+
+    Args:
+        url: QUrl object.
+    """
+    return QDesktopServices.openUrl(url)
+
+
+def openHelp(queryString=""):
+    path = pluginDir("web", "help", "guide", "index.html")
+    if not os.path.isfile(path):
+        QMessageBox.warning(None, PLUGIN_NAME,
+                            "The local usage guide is missing from this installation. Reinstall Styx3D.")
+        return False
+    url = QUrl.fromLocalFile(path)
+    query = QUrlQuery(queryString)
+    dialog = query.queryItemValue("dlg")
+    section = {"scene": "scene-settings", "dem": "dem-layer", "raster": "raster-maps",
+               "vector": "vector-layer", "northarrow": "north-arrow-dialog"}.get(dialog)
+    if section:
+        url.setFragment(section)
+    return openUrl(url)
+
+
+def warningIcon():
+    if os.name == "nt":
+        return QgsApplication.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning)
+
+    return QgsApplication.getThemeIcon("mIconWarning.svg")
+
+
+def pluginIcon():
+    return QIcon(pluginIconPath())
 
 
 def selectImageFile(parent=None, directory=None):

@@ -3,24 +3,31 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # begin: 2015-03-05
 
+from dataclasses import dataclass
 import math
+
 from qgis.core import QgsPointXY, QgsRectangle, QgsGeometry
 
 
 class MapExtent:
 
-    def __init__(self, center, width, height, rotation=0):
-        """
-        args:
-          center        -- QgsPointXY
-          width, height -- float
-          rotation      -- int/float. in degrees counter-clockwise.
-        """
+    def __init__(self, center: QgsPointXY, width: float, height: float, rotation: float = 0):
         self._center = center
         self._width = width
         self._height = height
         self._rotation = rotation
         self._updateDerived()
+
+    def __eq__(self, other):
+        if not isinstance(other, MapExtent):
+            return NotImplemented
+
+        return (
+            self._center == other._center
+            and self._width == other._width
+            and self._height == other._height
+            and self._rotation == other._rotation
+        )
 
     def clone(self):
         return MapExtent(self._center, self._width, self._height, self._rotation)
@@ -36,7 +43,7 @@ class MapExtent:
                             center.x() + half_width, center.y() + half_height)
 
     @staticmethod
-    def rotatePoint(x, y, degrees, origin=None):
+    def rotatePoint(x, y, degrees, origin=None) -> tuple[float, float]:
         """Rotate point around the origin"""
         if origin:
             x = x - origin.x()
@@ -86,12 +93,12 @@ class MapExtent:
         self._updateDerived()
         return self
 
-    def point(self, nx, ny, y_inverted=False):
+    def point(self, nx, ny, y_inverted=False) -> tuple[float, float]:
         """
         args:
           nx, ny     -- normalized x and y. 0 <= nx <= 1, 0 <= ny <= 1.
-          y_inverted -- If True, lower-left is (0, 1) and upper-right is (1, 0).
-                        Or else lower-left is (0, 0) and upper-right is (1, 1).
+          y_inverted -- If False, lower-left is (0, 0) and upper-right is (1, 1).
+                        Or else lower-left is (0, 1) and upper-right is (1, 0).
         """
         ur_rect = self._unrotated_rect
         x = ur_rect.xMinimum() + nx * ur_rect.width()
@@ -130,13 +137,13 @@ class MapExtent:
         return self
 
     @staticmethod
-    def fromRect(rect):
+    def fromRect(rect: QgsRectangle):
         return MapExtent(rect.center(), rect.width(), rect.height())
 
     @staticmethod
-    def fromMapSettings(mapSettings, square=False):
+    def fromMapSettings(mapSettings, square=False, ignoreRotation=False):
         extent = mapSettings.visibleExtent()
-        rotation = mapSettings.rotation()
+        rotation = 0 if ignoreRotation else mapSettings.rotation()
         if rotation == 0:
             e = MapExtent(extent.center(), extent.width(), extent.height())
         else:
@@ -198,7 +205,7 @@ class MapExtent:
 
         return geotransform
 
-    def center(self):
+    def center(self) -> QgsPointXY:
         return self._center
 
     def width(self):
@@ -212,6 +219,17 @@ class MapExtent:
 
     def unrotatedRect(self):
         return self._unrotated_rect
+
+    def toDict(self):
+        d = {
+            "cx": self._center.x(),
+            "cy": self._center.y(),
+            "width": self._width,
+            "height": self._height
+        }
+        if self._rotation:
+            d["rotation"] = self._rotation
+        return d
 
     def geometry(self):
         geom = QgsGeometry.fromRect(self._unrotated_rect)
@@ -233,8 +251,107 @@ class MapExtent:
         return pts
 
     def __repr__(self):
-        return "MapExtent(c:{0}, w:{1}, h:{2}, r:{3})".format(self._center.toString(), self._width, self._height, self._rotation)
+        return f"MapExtent(c:{self._center}, w:{self._width}, h:{self._height}, r:{self._rotation})"
 
-        # print coordinates of vertices
-        pts = self.verticies()
-        return "MapExtent:" + ",".join(["P{0}({1})".format(x_y[0], x_y[1].toString()) for x_y in enumerate(pts)])
+
+@dataclass
+class GridShape:
+    cols: int
+    rows: int
+
+
+class RegularGrid:
+
+    def __init__(self, rect: QgsRectangle, shape: GridShape):
+        """
+        rect: The rectangular extent covered by the grid.
+        shape: The number of grid points in each direction.
+        """
+        self.rect = rect
+        self.shape = shape
+
+    def xres(self):
+        return self.rect.width() / (self.shape.cols - 1)
+
+    def yres(self):
+        return self.rect.height() / (self.shape.rows - 1)
+
+    def intersection(self, rect: QgsRectangle):
+        r = self.rect.intersect(rect)
+        if r.isEmpty():
+            return None
+
+        xres, yres = self.xres(), self.yres()
+        xmin, ymin = self.rect.xMinimum(), self.rect.yMinimum()
+
+        col_min = math.ceil((r.xMinimum() - xmin) / xres)
+        col_max = math.floor((r.xMaximum() - xmin) / xres)
+        row_min = math.ceil((r.yMinimum() - ymin) / yres)
+        row_max = math.floor((r.yMaximum() - ymin) / yres)
+
+        if col_min > col_max or row_min > row_max:
+            return None
+
+        return RegularGrid(
+            QgsRectangle(
+                xmin + col_min * xres,
+                ymin + row_min * yres,
+                xmin + col_max * xres,
+                ymin + row_max * yres
+            ),
+            GridShape(
+                col_max - col_min + 1,
+                row_max - row_min + 1,
+            )
+        )
+
+
+@dataclass
+class ZRange:
+    zmin: float
+    zmax: float
+
+
+@dataclass
+class BoundingVolume:
+
+    xmin: float
+    ymin: float
+    zmin: float
+    xmax: float
+    ymax: float
+    zmax: float
+
+    def xSize(self):
+        return self.xmax - self.xmin
+
+    def ySize(self):
+        return self.ymax - self.ymin
+
+    def zSize(self):
+        return self.zmax - self.zmin
+
+    def toObbData(self):
+        hx = self.xSize() / 2
+        hy = self.ySize() / 2
+        hz = self.zSize() / 2
+
+        cx = self.xmin + hx
+        cy = self.ymin + hy
+        cz = self.zmin + hz
+
+        return [
+            cx, cy, cz,
+            hx, 0, 0,
+            0, hy, 0,
+            0, 0, hz
+        ]
+
+    @staticmethod
+    def fromExtent(extent: MapExtent, zmin, zmax):
+        rect = extent.unrotatedRect()
+        return BoundingVolume(rect.xMinimum(), rect.yMinimum(), zmin, rect.xMaximum(), rect.yMaximum(), zmax)
+
+    @staticmethod
+    def fromRect(rect: QgsRectangle, zrange: ZRange):
+        return BoundingVolume(rect.xMinimum(), rect.yMinimum(), zrange.zmin, rect.xMaximum(), rect.yMaximum(), zrange.zmax)

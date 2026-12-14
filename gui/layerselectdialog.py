@@ -4,16 +4,17 @@
 # begin: 2015-04-22
 
 from qgis.PyQt.QtWidgets import QDialog, QDialogButtonBox, QLabel, QVBoxLayout
-from qgis.core import Qgis, QgsLayerTreeModel, QgsMapLayerProxyModel, QgsProject
+from qgis.core import Qgis, QgsLayerTreeModel, QgsProject
 from qgis.gui import QgsMapLayerComboBox
 
 from .ui.layerselectdialog import Ui_LayerSelectDialog
+from ..core.mapextent import MapExtent
 
 
 class LayerSelectDialog(QDialog):
 
     def __init__(self, parent):
-        QDialog.__init__(self, parent)
+        super().__init__(parent)
 
         self.mapSettings = None
         self.canvasReady = False    # whether map settings have been applied to map canvas
@@ -31,7 +32,7 @@ class LayerSelectDialog(QDialog):
             layer.setItemVisibilityChecked(layer.layerId() in ids)
 
         self.model = QgsLayerTreeModel(self.root)
-        self.model.setFlags(QgsLayerTreeModel.AllowNodeChangeVisibility)
+        self.model.setFlags(QgsLayerTreeModel.Flag.AllowNodeChangeVisibility)
         self.ui.treeView.setModel(self.model)
 
     def setMapSettings(self, mapSettings):
@@ -63,8 +64,9 @@ class LayerSelectDialog(QDialog):
 
             c.setCanvasColor(s.backgroundColor())
             c.setDestinationCrs(s.destinationCrs())
-            c.setRotation(s.rotation())
-            c.setExtent(s.extent())
+
+            extent = MapExtent.fromMapSettings(s, square=True, ignoreRotation=True)
+            c.setExtent(extent.unrotatedRect())
 
             self.canvasReady = True
 
@@ -73,19 +75,15 @@ class LayerSelectDialog(QDialog):
 
 class SingleLayerSelectDialog(QDialog):
 
-    def __init__(self, parent=None, label=""):
-
-        QDialog.__init__(self, parent)
+    def __init__(self, parent, label=""):
+        super().__init__(parent)
 
         vl = QVBoxLayout()
         if label:
             vl.addWidget(QLabel(label))
 
         self.comboBox = QgsMapLayerComboBox()
-        if Qgis.QGIS_VERSION_INT < 33400:
-            self.comboBox.setFilters(QgsMapLayerProxyModel.HasGeometry | QgsMapLayerProxyModel.RasterLayer | QgsMapLayerProxyModel.MeshLayer)
-        else:
-            self.comboBox.setFilters(Qgis.LayerFilters(Qgis.LayerFilter.HasGeometry | Qgis.LayerFilter.RasterLayer | Qgis.LayerFilter.MeshLayer))
+        self.comboBox.setFilters(Qgis.LayerFilters(Qgis.LayerFilter.HasGeometry | Qgis.LayerFilter.RasterLayer | Qgis.LayerFilter.MeshLayer))
 
         vl.addWidget(self.comboBox)
 

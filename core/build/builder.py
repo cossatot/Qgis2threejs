@@ -3,47 +3,167 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # begin: 2014-01-16
 
-from qgis.core import Qgis, QgsApplication
+from threading import Lock
+import traceback
+
+from qgis.core import QgsApplication
+from qgis.PyQt.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from ..const import LayerType
-from .datamanager import ImageManager
+from ..exportsettings import BuildDEMOptions, ExportSettings, Layer
+from .exceptions import BuilderError
+from .datamanager.image import ImageManager
 from .dem.builder import DEMLayerBuilder
+from .raster import RasterLayerBuilder
 from .vector.builder import VectorLayerBuilder
-from .pointcloud.builder import PointCloudLayerBuilder
-from ...utils import int_color
+from ...utils.basic import noop
+from ...utils.js import int_color
+from ...utils.logging import logger
 
 
 LayerBuilderFactory = {
     LayerType.DEM: DEMLayerBuilder,
+    LayerType.RASTER: RasterLayerBuilder,
     LayerType.POINT: VectorLayerBuilder,
     LayerType.LINESTRING: VectorLayerBuilder,
-    LayerType.POLYGON: VectorLayerBuilder,
-    LayerType.POINTCLOUD: PointCloudLayerBuilder
+    LayerType.POLYGON: VectorLayerBuilder
 }
 
 
-class ThreeJSBuilder:
+class ThreeJSBuilder(QObject):
 
-    def __init__(self, settings, progress=None, log=None):
-        self.settings = settings
-        self.progress = progress or dummyProgress
-        self.log = log or dummyLogMessage
-        self.imageManager = ImageManager(settings)
+    # signals - builder to controller interface
+    dataReady = pyqtSignal(dict)
+    taskCompleted = pyqtSignal()
+    taskFailed = pyqtSignal(str, str)                 # target ("scene" or layer name), traceback or message
+    taskWarning = pyqtSignal(str, str)                # target ("scene" or layer name), message
+    taskAborted = pyqtSignal()
+    progressUpdated = pyqtSignal(int, int, str)       # current, total, msg
 
-        self._canceled = False
+    readyToQuit = pyqtSignal()
 
-    def buildScene(self, build_layers=True, cancelSignal=None):
-        self.progress(5, "Building scene...")
-        be = self.settings.baseExtent()
-        mapTo3d = self.settings.mapTo3d()
+    def __init__(self, parent, progress=None, log=None, isInUiThread=True):
+        super().__init__(parent)
+
+        self.progress = progress or self._progress
+        self.log = log or noop
+
+        self._aborted = False
+        self._isInUiThread = isInUiThread
+        self._lock = Lock()
+
+        self.currentProgress = 0
+
+    def _progress(self, current, total=100, msg=""):
+        total = total or 100
+        self.currentProgress = int(current / total * 100)
+        self.progressUpdated.emit(current, total, msg)
+
+    @property
+    def aborted(self):
+        if self._isInUiThread:
+            QgsApplication.processEvents()
+            return self._aborted
+
+        with self._lock:
+            return self._aborted
+
+    @aborted.setter
+    def aborted(self, value):
+        with self._lock:
+            if self._aborted != value:
+                self._aborted = value
+                logger.debug(f"ThreeJSBuilder: aborted={self._aborted}.")
+
+    def abort(self):
+        self.aborted = True
+
+    @pyqtSlot()
+    def quit(self):
+        # break circular references
+        self.log = noop
+        self.progress = noop
+
+        # move to the main thread
+        self.moveToThread(QgsApplication.instance().thread())
+        self.readyToQuit.emit()
+
+    @pyqtSlot(ExportSettings)
+    def buildSceneSlot(self, settings):
+        self.aborted = False
+
+        try:
+            data = self.buildScene(settings)
+            if data:
+                self.dataReady.emit(data)
+
+        except BuilderError as e:
+            self.taskFailed.emit("scene", str(e))
+
+        except Exception as _:
+            self.taskFailed.emit("scene", traceback.format_exc())
+
+        else:
+            self.taskCompleted.emit()
+
+    @pyqtSlot(Layer, object, ExportSettings)
+    def buildLayerSlot(self, layer, buildOptions: BuildDEMOptions | None, settings):
+        self.aborted = False
+
+        try:
+            layerBuilder = self._layerBuilder(layer, settings, buildOptions, self.progress)
+
+            data = layerBuilder.build()
+            if data:
+                self.dataReady.emit(data)
+
+                for buildTask in layerBuilder.buildTasks():
+                    if self.aborted:
+                        self.taskAborted.emit()
+                        return
+
+                    data = buildTask.build()
+                    if data:
+                        data["progress"] = self.currentProgress
+                        self.dataReady.emit(data)
+
+        except BuilderError as e:
+            self.taskFailed.emit(layer.name, str(e))
+
+        except Exception as _:
+            self.taskFailed.emit(layer.name, traceback.format_exc())
+
+        else:
+            self.taskCompleted.emit()
+
+    @pyqtSlot(str, Layer, int, int, int, bool, ExportSettings)
+    def buildTileSlot(self, url, layer, level, x, y, onlyMaterial, settings):
+        try:
+            builder = self._layerBuilder(layer, settings)
+
+            data = builder.buildTile(url, level, x, y, onlyMaterial)
+            if data:
+                self.dataReady.emit(data)
+
+        except BuilderError as e:
+            self.taskFailed.emit(layer.name, str(e))
+
+        except Exception as _:
+            self.taskFailed.emit(layer.name, traceback.format_exc())
+
+        else:
+            self.taskCompleted.emit()
+
+    def buildScene(self, settings):
+        be = settings.baseExtent()
+        mapTo3d = settings.mapTo3d()
 
         p = {
             "baseExtent": {
                 "cx": be.center().x(),
                 "cy": be.center().y(),
                 "width": be.width(),
-                "height": be.height(),
-                "rotation": be.rotation()
+                "height": be.height()
             },
             "origin": {
                 "x": mapTo3d.origin.x(),
@@ -53,7 +173,7 @@ class ThreeJSBuilder:
             "zScale": mapTo3d.zScale
         }
 
-        sp = self.settings.sceneProperties()
+        sp = settings.sceneProperties()
         p["light"] = "point" if sp.get("radioButton_PtLight") else "directional"
 
         if sp.get("groupBox_Fog"):
@@ -63,72 +183,24 @@ class ThreeJSBuilder:
                 "density": (d * d + 0.2) * 0.0002 / be.width()
             }
 
-        if self.settings.needsProjString():
-            crs = self.settings.crs
-            p["proj"] = crs.toProj4() if Qgis.QGIS_VERSION_INT < 31003 else crs.toProj()
+        if settings.needsProjString():
+            crs = settings.crs
+            p["proj"] = crs.toProj()
 
-        self.log("Z scale: {}".format(mapTo3d.zScale))
+        self.log(f"[scene] Z scale: {mapTo3d.zScale}")
 
-        obj = {
+        return {
             "type": "scene",
             "properties": p
         }
 
-        if build_layers:
-            obj["layers"] = self.buildLayers(cancelSignal)
+    def _layerBuilder(self, layer, settings, buildOptions=None, progress=None):
+        imageManager = ImageManager(settings.mapSettings)
 
-        return obj
+        def log(msg, warning=False):
+            if warning:
+                self.taskWarning.emit(layer.name, msg)
 
-    def buildLayers(self, cancelSignal=None):
-        if cancelSignal:
-            cancelSignal.connect(self.cancel)
+            self.log(f"[{layer.name}] {msg}", warning)
 
-        layers = []
-        layer_list = [layer for layer in self.settings.layers() if layer.visible]
-        total = len(layer_list)
-        for i, layer in enumerate(layer_list):
-            self.progress(int(i / total * 80) + 10, "Building {} layer...".format(layer.name))
-
-            if self.canceled:
-                break
-
-            obj = self.buildLayer(layer, cancelSignal)
-            if obj:
-                layers.append(obj)
-
-        if cancelSignal:
-            cancelSignal.disconnect(self.cancel)
-
-        return layers
-
-    def buildLayer(self, layer, cancelSignal=None):
-        builder = LayerBuilderFactory.get(layer.type, VectorLayerBuilder)(self.settings, layer, self.imageManager)
-        return builder.build(cancelSignal=cancelSignal)
-
-    def layerBuilders(self, layer):
-        builder = LayerBuilderFactory.get(layer.type, VectorLayerBuilder)(self.settings, layer, self.imageManager)
-        yield builder
-
-        for builder in builder.subBuilders():
-            yield builder
-
-    @property
-    def canceled(self):
-        if not self._canceled:
-            QgsApplication.processEvents()
-        return self._canceled
-
-    @canceled.setter
-    def canceled(self, value):
-        self._canceled = value
-
-    def cancel(self):
-        self._canceled = True
-
-
-def dummyProgress(percentage=None, msg=None):
-    pass
-
-
-def dummyLogMessage(msg, warning=False):
-    pass
+        return LayerBuilderFactory.get(layer.type, VectorLayerBuilder)(layer, settings, imageManager, buildOptions, progress=progress, log=log)

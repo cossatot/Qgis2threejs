@@ -4,27 +4,32 @@
 # begin: 2014-01-16
 
 from copy import deepcopy
+from dataclasses import dataclass
 import json
-import os
-import re
 
-from qgis.PyQt.QtCore import QSettings, QSize, QUrl
+from qgis.PyQt.QtCore import QSettings, QSize
 from qgis.core import QgsMapSettings, QgsPoint, QgsPointXY, QgsProject
 
-from .const import ATConst, GEOM_WIDGET_MAX_COUNT, LayerType, layerTypeFromMapLayer
-from .demprovider import GDALDEMProvider, FlatDEMProvider
+from .const import LayerType
 from .mapextent import MapExtent
 from .mapto3d import MapTo3D
-from .plugin.pluginmanager import pluginManager
-from ..conf import DEF_SETS, DEBUG_MODE, PLUGIN_VERSION_INT
-from ..utils import createUid, getLayersInProject, getTemplateConfig, logMessage, parseFloat, settingsFilePath
+from .build.dem.demprovider import FlatDEMProvider, GDALDEMProvider     # QGISRasterDEMProvider
+from ..conf import DEF_SETS
+from ..utils.basic import parseFloat
+from ..utils.logging import logger
+from ..utils.qgis import getLayersInProject, layerTypeFromMapLayer
 
 
 class BuildOptions:
+    def __getattr__(self, name):
+        return None
 
-    def __init__(self):
-        self.onlyMaterial = False
-        self.allMaterials = False
+
+@dataclass
+class BuildDEMOptions(BuildOptions):
+
+    onlyMaterial: bool = False
+    allMaterials: bool = False
 
 
 class Layer:
@@ -39,7 +44,6 @@ class Layer:
         # internal use
         self.jsLayerId = None
         self.mapLayer = None
-        self.opt = BuildOptions()
 
     def material(self, mtlId):
         for mtl in self.properties.get("materials", []):
@@ -72,14 +76,14 @@ class Layer:
     def toDict(self):
         return {"layerId": self.layerId,
                 "name": self.name,
-                "geomType": self.type,      # TODO: rename geomType to type (low priority)
+                "type": self.type,
                 "properties": self.properties,
                 "visible": self.visible}
 
     @classmethod
-    def fromDict(self, obj):
+    def fromDict(cls, obj):
         id = obj["layerId"]
-        t = obj["geomType"]
+        t = obj["type"]
 
         lyr = Layer(id, obj["name"], t, obj["properties"], obj["visible"])
         lyr.mapLayer = QgsProject.instance().mapLayer(id)
@@ -88,12 +92,10 @@ class Layer:
 
     @classmethod
     def fromQgsMapLayer(cls, mapLayer):
-        geomType = layerTypeFromMapLayer(mapLayer)
-        lyr = Layer(mapLayer.id(), mapLayer.name(), geomType, visible=False)
+        layerType = layerTypeFromMapLayer(mapLayer)
+        node = QgsProject.instance().layerTreeRoot().findLayer(mapLayer.id())
+        lyr = Layer(mapLayer.id(), mapLayer.name(), layerType, visible=bool(node and node.isVisible()))
         lyr.mapLayer = mapLayer
-
-        if geomType == LayerType.POINTCLOUD:
-            lyr.properties["url"] = urlFromPCLayer(mapLayer)
 
         return lyr
 
@@ -105,22 +107,26 @@ class ExportSettings:
 
     SCENE = "SCENE"
     CAMERA = "CAMERA"
+    CAMERA_POSE = "POSE"
     CONTROLS = "CTRL"
     LAYERS = "LAYERS"
     WIDGETS = "WIDGETS"
-    KEYFRAMES = "KEYFRAMES"
-    OPTIONS = "OPT"   # web export options
-    DECOR = "DECOR"   # obsolete since version 2.6
 
-    WIDGET_LIST = ["Navi", "NorthArrow", "Label"]
+    WIDGET_LIST = ["Navi", "NorthArrow"]
 
     def __init__(self):
+        # flag
+        self._updated = False   # set to True when data, mapSettings or crs is updated
+
+        self.clear()
+
+    def clear(self):
         self.data = {}
         self.mapSettings = None
         self.crs = None
 
-        self.isPreview = False
-        self.jsonSerializable = False
+        self.isPreview = True
+        self.requiresJsonSerializable = True
         self.localMode = False
 
         self.nextJsLayerId = 0
@@ -128,10 +134,14 @@ class ExportSettings:
         # cache
         self._baseExtent = None
         self._mapTo3d = None
-        self._templateConfig = None
 
-    def clear(self):
-        self.data = {}
+        self._updated = True
+
+    def isUpdated(self):
+        return self._updated
+
+    def clearUpdatedFlag(self):
+        self._updated = False
 
     def clone(self):
         s = ExportSettings()
@@ -143,85 +153,73 @@ class ExportSettings:
         t.mapSettings = QgsMapSettings(self.mapSettings) if self.mapSettings else None
         t.crs = self.crs
         t.isPreview = self.isPreview
-        t.jsonSerializable = self.jsonSerializable
+        t.requiresJsonSerializable = self.requiresJsonSerializable
         t.localMode = self.localMode
         t.nextJsLayerId = self.nextJsLayerId
 
     def get(self, key, default=None):
         return self.data.get(key, default)
 
-    def loadSettings(self, settings):
-        self.data = settings
-        self._baseExtent = None
-        self._mapTo3d = None
-        self.updateLayers()
+    def set(self, key, value):
+        self.data[key] = value
+        self._updated = True
 
-    def loadSettingsFromFile(self, filepath=None):
-        """load settings from a JSON file"""
-        self.data = {}
-        if not filepath:
-            filepath = settingsFilePath()   # get settings file path for current project
-            if not os.path.exists(filepath):
-                self.updateLayers()
-                return False
+    def initialize(self, mapSettings=None, isPreview=True, requiresJsonSerializable=True):
+        self.clear()
 
-        try:
-            with open(filepath, "r", encoding="utf-8") as f:
-                settings = json.load(f)
-        except Exception as e:
-            logMessage("Failed to load export settings from file. Error: " + str(e), error=True)
-            self.updateLayers()
-            return False
+        if mapSettings:
+            self.setMapSettings(mapSettings)
 
-        logMessage("Export settings loaded from file:" + filepath)
+        self.isPreview = isPreview
+        self.requiresJsonSerializable = requiresJsonSerializable
 
-        # transform layer dict to Layer object
-        settings[ExportSettings.LAYERS] = [Layer.fromDict(lyr) for lyr in settings.get(ExportSettings.LAYERS, [])]
-
-        if settings.get("Version", 0) < 20700:
-            try:
-                self.loadEarlierFormatData(settings)
-            except Exception as e:
-                logMessage("ExportSettings: Failed to load some properties which were saved with an earlier plugin version.", warning=True)
-
-                if DEBUG_MODE:
-                    raise e
-        else:
-            self.loadSettings(settings)
-        return True
-
-    def saveSettings(self, filepath=None):
-        """save settings to a JSON file"""
-        if not filepath:
-            filepath = settingsFilePath()
-            if not filepath:
-                return False
-
-        self.data["Version"] = PLUGIN_VERSION_INT
-
+    def saveToProject(self):
+        """Store scene settings in the project; QGIS writes them on Save Project."""
         def default(obj):
             if isinstance(obj, Layer):
                 return obj.toDict()
             raise TypeError(repr(obj) + " is not JSON serializable")
 
-        try:
-            with open(filepath, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, ensure_ascii=False, indent=2, default=default, sort_keys=True)
-            return True
-        except Exception as e:
-            logMessage("Failed to save export settings: " + str(e), warning=True)
+        data = dict(self.data, Format="Styx3D", SchemaVersion=1)
+        text = json.dumps(data, ensure_ascii=False, default=default, sort_keys=True)
+        project = QgsProject.instance()
+        previous, _ = project.readEntry("Styx3D", "settings")
+        if previous != text:
+            return project.writeEntry("Styx3D", "settings", text)
+        return True
+
+    def loadFromProject(self):
+        """Read only the embedded Styx3D schema; no external settings imports."""
+        text, found = QgsProject.instance().readEntry("Styx3D", "settings")
+        self.clear()
+        if not found:
+            self.updateLayers()
             return False
+        try:
+            data = json.loads(text)
+            if data.get("Format") != "Styx3D" or data.get("SchemaVersion") != 1:
+                raise ValueError("Unsupported Styx3D settings format")
+            data[self.LAYERS] = [Layer.fromDict(layer) for layer in data.get(self.LAYERS, [])]
+            self.data = data
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            logger.error(f"Failed to load project scene settings: {error}")
+            self.updateLayers()
+            return False
+        self.updateLayers()
+        return True
 
     def setMapSettings(self, settings):
         """settings: QgsMapSettings"""
+        self.mapSettings = settings
         self._baseExtent = None
         self._mapTo3d = None
-        self.mapSettings = settings
+        self._updated = True
 
         self.setCrs(settings.destinationCrs())
 
     def setCrs(self, crs):
         self.crs = crs
+        self._updated = True
 
     def baseExtent(self):
         if self._baseExtent:
@@ -230,20 +228,27 @@ class ExportSettings:
         sp = self.sceneProperties()
         if sp.get("radioButton_FixedExtent", False):
             try:
-                self._baseExtent = MapExtent(QgsPointXY(float(sp.get("lineEdit_CenterX", 0)),
-                                                        float(sp.get("lineEdit_CenterY", 0))),
-                                             float(sp.get("lineEdit_Width", 0)),
-                                             float(sp.get("lineEdit_Height", 0)),
-                                             float(sp.get("lineEdit_Rotation", 0)))
+                self._baseExtent = MapExtent(
+                    QgsPointXY(
+                        float(sp.get("lineEdit_CenterX", 0)),
+                        float(sp.get("lineEdit_CenterY", 0))
+                    ),
+                    float(sp.get("lineEdit_Width", 0)),
+                    float(sp.get("lineEdit_Height", 0))
+                )
             except ValueError:
-                logMessage("Invalid extent. Check out scene properties.", warning=True)
+                logger.warning("Invalid extent. Check out scene properties.")
 
         elif self.mapSettings:
-            self._baseExtent = MapExtent.fromMapSettings(self.mapSettings, sp.get("checkBox_FixAspectRatio", True))
+            self._baseExtent = MapExtent.fromMapSettings(
+                self.mapSettings,
+                square=sp.get("checkBox_FixAspectRatio", True),
+                ignoreRotation=True
+            )
 
         return self._baseExtent
 
-    def mapTo3d(self):
+    def mapTo3d(self) -> MapTo3D:
         if self._mapTo3d:
             return self._mapTo3d
 
@@ -259,7 +264,7 @@ class ExportSettings:
         except ValueError:
             zScale = DEF_SETS.Z_EXAGGERATION
             zShift = DEF_SETS.Z_SHIFT
-            logMessage("Invalid z exaggeration. Check out scene properties.", warning=True)
+            logger.warning("Invalid z exaggeration. Check out scene properties.")
 
         if sp.get("comboBox_xyShift", True):
             origin = QgsPoint(be.center().x(), be.center().y(), -zShift)
@@ -271,64 +276,16 @@ class ExportSettings:
         return self._mapTo3d
 
     def checkValidity(self):
-        """check validity of export settings. return error message as str. return None if valid."""
+        """check validity of scene settings. return error message as str. return None if valid."""
         return None
 
-    # web export
-    def template(self):
-        return self.data.get("Template", DEF_SETS.TEMPLATE)
-
-    def setTemplate(self, filepath):
-        """filepath: relative path from html_templates directory or absolute path to a template html file"""
-        self.data["Template"] = filepath
-        self._templateConfig = None
-
-    def templateConfig(self):
-        if self._templateConfig:
-            return self._templateConfig
-        self._templateConfig = getTemplateConfig(self.template())
-        return self._templateConfig
-
-    def outputFileName(self):
-        return self.data.get("OutputFilename", "")
-
-    def outputFileTitle(self):
-        return os.path.splitext(os.path.basename(self.outputFileName()))[0]
-
-    def outputDirectory(self):
-        return os.path.split(self.outputFileName())[0]
-
-    def outputDataDirectory(self):
-        return os.path.join(self.outputDirectory(), "data", self.outputFileTitle())
-
-    def setOutputFilename(self, filepath=""):
-        self.data["OutputFilename"] = filepath
-
-    def title(self):
-        return self.data.get("Title", "")
-
-    def setTitle(self, title):
-        self.data["Title"] = title
-
-    def options(self):
-        return self.data.get(ExportSettings.OPTIONS, {})
-
-    def option(self, key):
-        return self.data.get(ExportSettings.OPTIONS, {}).get(key)
-
-    def setOption(self, key, value):
-        self.data[ExportSettings.OPTIONS] = self.data.get(ExportSettings.OPTIONS, {})
-        self.data[ExportSettings.OPTIONS][key] = value
-
-    def clearOptions(self):
-        self.data[ExportSettings.OPTIONS] = {}
 
     # scene
     def sceneProperties(self):
         return self.data.get(ExportSettings.SCENE, {})
 
     def setSceneProperties(self, properties):
-        self.data[ExportSettings.SCENE] = properties
+        self.set(ExportSettings.SCENE, properties)
         self._baseExtent = None
         self._mapTo3d = None
 
@@ -345,47 +302,60 @@ class ExportSettings:
         return self.sceneProperties().get("radioButton_WGS84", False)
 
     def needsProjString(self):
-        return self.isCoordLatLon() or (not self.isPreview and "proj4.js" in self.templateConfig().get("scripts", ""))
+        return self.isCoordLatLon()
 
     # camera
     def isOrthoCamera(self):
         return (self.data.get(ExportSettings.CAMERA) == "ORTHO")
 
     def setCamera(self, is_ortho):
-        self.data[ExportSettings.CAMERA] = "ORTHO" if is_ortho else "PERSPECTIVE"
+        self.set(ExportSettings.CAMERA, "ORTHO" if is_ortho else "PERSPECTIVE")
+
+    # camera pose
+    def cameraPose(self):
+        """return (position, target): QgsPoint"""
+        p = self.data.get(ExportSettings.CAMERA_POSE, {})
+        pos = p.get("position")
+        tgt = p.get("target")
+        return (QgsPoint(pos[0], pos[1], pos[2]) if pos else None,
+                QgsPoint(tgt[0], tgt[1], tgt[2]) if tgt else None)
+
+    def setCameraPose(self, position, target):
+        """position, target: dict with x, y, z keys"""
+        p = self.data.get(ExportSettings.CAMERA_POSE, {})
+        p["position"] = [position["x"], position["y"], position["z"]]
+        p["target"] = [target["x"], target["y"], target["z"]]
+        self.set(ExportSettings.CAMERA_POSE, p)
 
     # controls
     def controls(self):
-        ctrl = self.data.get(ExportSettings.CONTROLS, {}).get("comboBox_Controls")
+        ctrl = self.data.get(ExportSettings.CONTROLS, {}).get("name")
         if ctrl:
             return ctrl
-        return QSettings().value("/Qgis2threejs/lastControls", DEF_SETS.CONTROLS, type=str)
+        return QSettings().value("/Styx3D/lastControls", DEF_SETS.CONTROLS, type=str)
 
     def setControls(self, name):
-        self.data[ExportSettings.CONTROLS] = {"comboBox_Controls": name}
+        self.set(ExportSettings.CONTROLS, {"name": name})
 
     # layer
-    def layers(self):
-        return self.data.get(ExportSettings.LAYERS, [])
+    def layers(self, export_only=False):
+        layers = self.data.get(ExportSettings.LAYERS, [])
+        if export_only:
+            return [lyr for lyr in layers if lyr.visible]
 
-    def layersToExport(self):
-        return [lyr for lyr in self.layers() if lyr.visible]
+        return layers
 
-    def mapLayerIdsToExport(self):
-        return [lyr.layerId for lyr in self.layers() if lyr.visible]
-
-    def jsLayerIdsToExport(self):
-        return [lyr.jsLayerId for lyr in self.layers() if lyr.visible]
+    def layerIdsToExport(self):
+        return [lyr.layerId for lyr in self.layers(export_only=True)]
 
     def updateLayers(self):
         """Updates layer objects in settings using current project layer structure.
            Adds layer objects newly added to the project and removes layer objects
            deleted from the project. Layer IDs are renumbered."""
 
-        # Additional point cloud layers
-        layers = [lyr for lyr in self.layers() if lyr.layerId.startswith("pc:")]
+        layers = []
 
-        # DEM, vector and point cloud layers in QGIS project
+        # DEM and vector layers in QGIS project
         for mapLayer in getLayersInProject():
             layerType = layerTypeFromMapLayer(mapLayer)
             if layerType is None:
@@ -395,33 +365,20 @@ class ExportSettings:
             if layer:
                 # update layer and layer name
                 layer.mapLayer = mapLayer
+                layer.type = layerType
                 layer.name = layer.properties.get("lineEdit_Name") or mapLayer.name()
-
-                if layerType == LayerType.POINTCLOUD:
-                    layer.properties["url"] = urlFromPCLayer(mapLayer)     # update url
             else:
                 layer = Layer.fromQgsMapLayer(mapLayer)
-            layers.append(layer)
 
-        # DEM provider plugin layers
-        for plugin in pluginManager().demProviderPlugins():
-            layerId = "plugin:" + plugin.providerId()
-            layer = self.getLayer(layerId)
-            if layer is None:
-                layer = Layer(layerId, plugin.providerName(), LayerType.DEM, visible=False)
-            layers.append(layer)
+            if layer:
+                if layer.properties.get("comboBox_ObjectType") == "3D Model":
+                    logger.warning(f"{layer.name}: imported model objects are not supported; layer disabled.")
+                    layer.properties = {}
+                    layer.visible = False
+                layers.append(layer)
 
-        # Flat plane
-        layer = self.getLayer("FLAT")        # for backward compatibility. id "FLAT" is obsolete since 2.7
-        if layer:
-            layer.layerId = "fp:" + createUid()
-            layers.append(layer)
-        elif len(self.layers()):
-            layers += [lyr for lyr in self.layers() if lyr.layerId.startswith("fp:")]
-        else:
-            layerId = "fp:" + createUid()
-            layer = Layer(layerId, "Flat Plane", LayerType.DEM, visible=False)
-            layers.append(layer)
+        # Reference planes exist only when the user explicitly adds them.
+        layers += [lyr for lyr in self.layers() if lyr.layerId.startswith("fp:")]
 
         # renumber jsLayerId
         self.nextJsLayerId = 0
@@ -429,7 +386,7 @@ class ExportSettings:
             layer.jsLayerId = self.nextJsLayerId
             self.nextJsLayerId += 1
 
-        self.data[ExportSettings.LAYERS] = layers
+        self.set(ExportSettings.LAYERS, layers)
 
     def getLayer(self, layerId):
         if layerId:
@@ -445,31 +402,26 @@ class ExportSettings:
             if layer.jsLayerId == jsLayerId:
                 return layer
 
+    def setLayer(self, layer):
+        """update layer in layer list"""
+        target = self.getLayer(layer.layerId)
+        if target:
+            layer.copyTo(target)
+            self._updated = True
+
     def addLayer(self, layer):
         """append an additional layer to layer list"""
-        layer = layer.clone()
         layer.jsLayerId = self.nextJsLayerId
         self.nextJsLayerId += 1
 
         layers = self.layers()
         layers.append(layer)
-        self.data[ExportSettings.LAYERS] = layers
-        return layer
-
-    def insertLayer(self, index, layer):
-        """insert an additional layer to layer list at given index"""
-        layer = layer.clone()
-        layer.jsLayerId = self.nextJsLayerId
-        self.nextJsLayerId += 1
-
-        layers = self.layers()
-        layers.insert(index, layer)
-        self.data[ExportSettings.LAYERS] = layers
+        self.set(ExportSettings.LAYERS, layers)
         return layer
 
     def removeLayer(self, layerId):
         """remove layer with given layer ID from layer list"""
-        self.data[ExportSettings.LAYERS] = [lyr for lyr in self.layers() if lyr.layerId != layerId]
+        self.set(ExportSettings.LAYERS, [lyr for lyr in self.layers() if lyr.layerId != layerId])
 
     # layer - DEM
     def demProviderByLayerId(self, id):
@@ -478,17 +430,9 @@ class ExportSettings:
             alt = parseFloat(layer.properties.get("lineEdit_Altitude", 0)) if layer else 0
             return FlatDEMProvider(alt or 0)
 
-        if id.startswith("plugin:"):
-            provider = pluginManager().findDEMProvider(id[7:])
-            if provider:
-                return provider(str(self.crs.toWkt()))
-
-            logMessage('Plugin "{0}" not found'.format(id), warning=True)
-
-        else:
-            layer = QgsProject.instance().mapLayer(id)
-            if layer:
-                return GDALDEMProvider(layer.source(), str(self.crs.toWkt()), source_wkt=str(layer.crs().toWkt()))    # use CRS set to the layer in QGIS
+        layer = QgsProject.instance().mapLayer(id)
+        if layer:
+            return GDALDEMProvider(layer.source(), str(self.crs.toWkt()), source_wkt=str(layer.crs().toWkt()))
 
         return FlatDEMProvider()
 
@@ -506,22 +450,14 @@ class ExportSettings:
     # widgets
     def widgetProperties(self, name):
         """name: widget name. Navi, NorthArrow or Label."""
-        widgets = self.data.get(ExportSettings.WIDGETS, self.data.get(ExportSettings.DECOR, {}))
-
-        if name == "Label":
-            p = widgets.get("Label")
-            if p:
-                return p
-            # for backward compatibility
-            return {"Header": widgets.get("HeaderLabel", ""),
-                    "Footer": widgets.get("FooterLabel", "")}
+        widgets = self.data.get(ExportSettings.WIDGETS, {})
 
         return widgets.get(name, {})
 
     def setWidgetProperties(self, name, properties):
-        widgets = self.data.get(ExportSettings.WIDGETS, self.data.get(ExportSettings.DECOR, {}))
+        widgets = self.data.get(ExportSettings.WIDGETS, {})
         widgets[name] = properties
-        self.data[ExportSettings.WIDGETS] = widgets
+        self.set(ExportSettings.WIDGETS, widgets)
 
     def isNavigationEnabled(self):
         return self.widgetProperties("Navi").get("enabled", True)
@@ -545,227 +481,6 @@ class ExportSettings:
         p["Footer"] = str(text)
         self.setWidgetProperties("Label", p)
 
-    # animation
-    def isAnimationEnabled(self):
-        return self.data.get(ExportSettings.KEYFRAMES, {}).get("enabled", False)
-
-    def enabledValidKeyframeGroups(self, layerId=None, warning_log=None):
-        if warning_log is None:
-            def warning_log(msg):
-                logMessage(msg, warning=True)
-
-        def warn_one_keyframe(group):
-            warning_log("'{}' group has only one keyframe. At least two keyframes are necessary for this group to work.".format(group["name"]))
-
-        d = self.data.get(ExportSettings.KEYFRAMES, {})
-
-        if layerId is None:
-            # camera motion
-            count = 0
-            for group in d.get("camera", {}).get("groups", []):
-                if group["enabled"]:
-                    if len(group["keyframes"]) > 1:
-                        count += 1
-                        yield group
-                    else:
-                        warn_one_keyframe(group)
-
-            if count > 1:
-                warning_log("There are {} enabled camera motion groups. They may not work properly due to conflicts.".format(count))
-
-        # layer animation
-        layers = d.get("layers", {})
-        idsToExport = self.mapLayerIdsToExport()
-
-        if layerId is not None:
-            layer = layers.get(layerId)
-            if layer:
-                layers = {layerId: layer}
-            else:
-                return
-
-        for layerId, layer in layers.items():
-            if layerId not in idsToExport:
-                continue
-
-            for group in layer["groups"]:
-                if not group["enabled"]:
-                    continue
-
-                if group["type"] == ATConst.ITEM_GRP_GROWING_LINE:
-                    layer = self.getLayer(layerId)
-                    if layer:
-                        if layer.properties.get("comboBox_ObjectType") in ["Line", "Thick Line"]:
-                            yield group
-                        else:
-                            warning_log("Layer '{}': Growing line animation is available with 'Line' and 'Thick Line'.".format(layer.name))
-                    else:
-                        warning_log("Layer not found: {}".format(layerId))
-
-                elif len(group["keyframes"]) > 1:
-                    yield group
-
-                else:
-                    warn_one_keyframe(group)
-
-    def hasEnabledValidKeyframeGroup(self):
-        for _ in self.enabledValidKeyframeGroups():
-            return True
-
-        return False
-
-    def animationData(self, layerId=None, export=False, warning_log=None):
-        d = self.data.get(ExportSettings.KEYFRAMES, {})
-        if not export:
-            if layerId:
-                return d.get("layers", {}).get(layerId, {})
-            return d
-
-        # for export
-        if not d.get("enabled"):
-            return {}
-
-        return {
-            "groups": deepcopyExcept(list(self.enabledValidKeyframeGroups(warning_log=warning_log)), ["name", "text"])
-        }
-
-    def setAnimationData(self, data):
-        d = self.data.get(ExportSettings.KEYFRAMES, {})
-        d.update(data)
-        self.data[ExportSettings.KEYFRAMES] = d
-
-    def groupsWithExpressions(self, layerId=None):
-        for group in self.enabledValidKeyframeGroups(layerId=layerId):
-            if group.get("type") == ATConst.ITEM_GRP_GROWING_LINE:
-                for k in group.get("keyframes", []):
-                    if k.get("sequential"):
-                        yield group
-                        break
-
-    def narrations(self, indent=2, indent_width=2, warning_log=None):
-        s = " " * indent_width
-        pattern = re.compile("<img.+?src=[\"|\'](.+?)[\"|\'].*?>", re.IGNORECASE)
-        img_dir = "./data/{}/img/".format(self.outputFileTitle())
-
-        d = []
-        files = set()
-        for g in self.enabledValidKeyframeGroups(warning_log=warning_log):
-            for k in g.get("keyframes", []):
-                nar = k.get("narration")
-                if not nar:
-                    continue
-
-                content = nar["text"]
-                for url in pattern.findall(content):
-                    if url.startswith("file://"):
-                        u = QUrl(url)
-                        content = content.replace(url, img_dir + u.fileName())
-                        files.add(u.toLocalFile())
-
-                content = "\n".join(map(lambda r: s * (indent + 1) + r, content.split("\n")))
-                html = '{}<div id="{}" class="narcontent">\n{}\n{}</div>'.format(s * indent, nar["id"], content, s * indent)
-                d.append(html)
-
-        return {
-            "html": "\n".join(d),
-            "files": list(files)
-        }
-
-    # for backward compatibility with < 2.7
-    def loadEarlierFormatData(self, settings):
-        for layer in settings[ExportSettings.LAYERS]:
-            p = layer.properties
-
-            if layer.type in (LayerType.POINT, LayerType.LINESTRING, LayerType.POLYGON):
-                objType = p.get("comboBox_ObjectType")
-
-                # renamed in 2.4
-                if objType == "Profile":
-                    p["comboBox_ObjectType"] = "Wall"
-                elif objType == "Triangular Mesh":
-                    p["comboBox_ObjectType"] = "Polygon"
-
-                # styleWidgetX were obsoleted since 2.7
-                if objType == "Icon":
-                    p["comboBox_ObjectType"] = "Billboard"      # renamed in 2.7
-                    v = p.get("styleWidget0")
-                    if v:
-                        p["comboEdit_Opacity"] = v
-
-                    v = p.get("styleWidget1")
-                    if v:
-                        p["comboEdit_FilePath"] = v
-
-                    self._style2geom(p, 2, 1)
-
-                elif objType == "Model File":
-                    p["comboBox_ObjectType"] = "3D Model"      # renamed in 2.7
-                    v = p.get("styleWidget0")
-                    if v:
-                        p["expression_FilePath"] = v
-
-                    self._style2geom(p, 1, 5)
-
-                else:
-                    # color and opacity
-                    v = p.get("styleWidget0")
-                    if v:
-                        p["comboEdit_Color"] = v
-
-                    v = p.get("styleWidget1")
-                    if v:
-                        p["comboEdit_Opacity"] = v
-
-                    # other widgets
-                    if layer.type == LayerType.POINT:
-                        if objType == "Point":
-                            v = p.get("styleWidget2")
-                            if v:
-                                p["mtlWidget0"] = v        # size
-
-                        else:
-                            self._style2geom(p, 2, 4)
-
-                    elif layer.type == LayerType.LINESTRING:
-                        if objType == "Line":
-                            v = p.get("styleWidget2")
-                            if v:
-                                p["mtlWidget0"] = v    # dashed
-
-                        elif objType == "Wall":
-                            v = p.get("styleWidget2")
-                            if v:
-                                p["comboEdit_altitude2"] = v
-
-                        else:
-                            self._style2geom(p, 2, 2)
-
-                    elif layer.type == LayerType.POLYGON:
-                        if objType == "Extruded":
-                            self._style2geom(p, 2, 1)
-
-                            v = p.get("styleWidget3")
-                            if v:
-                                p["comboEdit_Color2"] = v
-
-                        elif objType == "Overlay":
-                            v = p.get("styleWidget2")
-                            if v:
-                                p["comboEdit_Color2"] = v
-
-            elif layer.type == LayerType.DEM:
-                v = p.get("checkBox_Surroundings")      # renamed in 2.7
-                if v:
-                    p["checkBox_Tiles"] = v
-
-        self.loadSettings(settings)
-
-    def _style2geom(self, properties, offset=0, count=GEOM_WIDGET_MAX_COUNT):
-        for i in range(count):
-            v = properties.get("styleWidget" + str(i + offset))
-            if v:
-                properties["geomWidget" + str(i)] = v
-
 
 def calculateGridSegments(extent, sizeLevel, roughness=0):
     width, height = extent.width(), extent.height()
@@ -777,6 +492,7 @@ def calculateGridSegments(extent, sizeLevel, roughness=0):
     if roughness:
         if width % roughness != 0:
             width = int(width / roughness + 0.9999) * roughness
+
         if height % roughness != 0:
             height = int(height / roughness + 0.9999) * roughness
 
@@ -786,21 +502,8 @@ def calculateGridSegments(extent, sizeLevel, roughness=0):
 def deepcopyExcept(obj, keys_to_remove):
     if isinstance(obj, dict):
         return {k: deepcopyExcept(v, keys_to_remove) if isinstance(v, (dict, list)) else v for k, v in obj.items() if k not in keys_to_remove}
+
     elif isinstance(obj, list):
         return [deepcopyExcept(v, keys_to_remove) if isinstance(v, (dict, list)) else v for v in obj]
+
     return obj
-
-
-def urlFromPCLayer(mapLayer):
-    src = mapLayer.source()
-    if src.startswith("http"):
-        return ""       # not supported yet
-
-    if mapLayer.providerType() == "ept":
-        f = src
-    else:       # assume provider type is pdal
-        f = os.path.join(os.path.split(src)[0],
-                         "ept_" + os.path.splitext(os.path.basename(src))[0],
-                         "ept.json")
-
-    return QUrl.fromLocalFile(f).toString()
